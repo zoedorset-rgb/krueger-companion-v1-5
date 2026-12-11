@@ -5,13 +5,14 @@ import random
 import re
 import html
 from pathlib import Path
+import os
 from datetime import datetime
 import uuid
 
 APP_DIR = Path(__file__).parent
-DATA_DIR = APP_DIR / "data"
-MEMORY_FILE = DATA_DIR / "krueger_memory.json"
-DATA_DIR.mkdir(exist_ok=True)
+# V2.1: private user state is stored only in Supabase under RLS.
+DB_CLIENT = None
+AUTH_USER_ID = None
 
 CHARACTER = {
     "name": "Sabastian Josef Krueger",
@@ -123,29 +124,260 @@ PROACTIVE_TOPICS = {
     ],
 }
 
-def load_memory():
-    if MEMORY_FILE.exists():
-        try:
-            data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
-            merged = copy.deepcopy(DEFAULT_MEMORY)
-            merged.update(data)
-            # Merge nested profiles so older V1.5 memory files remain compatible.
-            for key in ("mission_profile", "relationship_profile", "personal_profile"):
-                base = DEFAULT_MEMORY[key].copy()
-                base.update(data.get(key, {}) if isinstance(data.get(key), dict) else {})
-                merged[key] = base
-            return merged
-        except Exception:
-            pass
-    return copy.deepcopy(DEFAULT_MEMORY)
+def _trust_label(value):
+    try:
+        score = int(value or 0)
+    except (TypeError, ValueError):
+        score = 25
+    if score < 25:
+        return "尚在观察"
+    if score < 50:
+        return "逐步建立"
+    if score < 75:
+        return "稳定信任"
+    return "高度信任"
+
+
+def _trust_score(label):
+    return {"尚在观察": 15, "逐步建立": 40, "稳定信任": 65, "高度信任": 85}.get(label, 40)
+
+
+def _json_text(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _from_json_text(value, fallback):
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def load_memory(client, user_id):
+    """Load authenticated user's data from the existing seven RLS-protected tables."""
+    fresh = copy.deepcopy(DEFAULT_MEMORY)
+
+    # Profile row is keyed by auth user id; RLS remains the authority.
+    try:
+        auth_user = client.auth.get_user().user
+        email = getattr(auth_user, "email", None) or ""
+        client.table("profiles").upsert(
+            {"user_id": user_id, "email": email}, on_conflict="user_id"
+        ).execute()
+    except Exception:
+        # A profile row is useful but not required to load the private state.
+        pass
+
+    # Small key/value memories retain the flexible V1.6/V1.62 memory model.
+    mem_rows = client.table("user_memories").select("memory_key,memory_value,category").eq("user_id", user_id).execute().data or []
+    stored = {}
+    for row in mem_rows:
+        stored[row.get("memory_key")] = _from_json_text(row.get("memory_value"), row.get("memory_value", ""))
+    for key in ("nickname", "preferences", "shared_memories", "personal_profile", "character_notes",
+                "relationship_profile", "chat_count", "last_topic", "recent_reply_ids",
+                "proactive_enabled", "proactive_frequency"):
+        if key in stored:
+            fresh[key] = stored[key]
+
+    # Relationship state is a dedicated row per user.
+    rel_rows = client.table("relationship_state").select("*").eq("user_id", user_id).limit(1).execute().data or []
+    if rel_rows:
+        rel = rel_rows[0]
+        fresh["relationship_stage"] = rel.get("relationship_stage") or "熟人"
+        fresh["intimacy_score"] = int(rel.get("intimacy_score") or 0)
+        fresh["trust_score"] = int(rel.get("trust_level") or 0)
+        fresh["growth_enabled"] = bool(rel.get("growth_enabled", True))
+        fresh["growth_speed"] = rel.get("growth_speed") or "标准"
+        fresh["auto_promotion"] = bool(rel.get("auto_promotion", True))
+        fresh.setdefault("relationship_profile", {})["trust_level"] = _trust_label(rel.get("trust_level"))
+        if rel.get("notes"):
+            fresh.setdefault("relationship_profile", {})["notes"] = rel["notes"]
+        fresh["_db_relationship_snapshot"] = {
+            "stage": fresh["relationship_stage"],
+            "intimacy": fresh["intimacy_score"],
+            "trust": fresh["trust_score"],
+        }
+
+    # Latest task dossier is the active V1.6 task profile.
+    task_rows = client.table("task_dossiers").select("*").eq("user_id", user_id).order("updated_at", desc=True).limit(1).execute().data or []
+    if task_rows:
+        task = task_rows[0]
+        fresh["_task_dossier_id"] = task.get("id")
+        fresh["mission_profile"] = {
+            "name": task.get("title") or "待命 / STANDBY",
+            "location": task.get("location") or "未指定",
+            "status": task.get("status") or "待命",
+            "objective": task.get("current_task") or "",
+            "notes": task.get("notes") or "",
+            "records": task.get("task_log") if isinstance(task.get("task_log"), list) else [],
+        }
+
+    # Recent messages are loaded separately from the memory key/value table.
+    chat_rows = client.table("chat_messages").select("role,content,metadata,created_at").eq("user_id", user_id).order("created_at", desc=True).limit(30).execute().data or []
+    chat_rows.reverse()
+    history = []
+    for row in chat_rows:
+        metadata = row.get("metadata") or {}
+        history.append({
+            "role": row.get("role", "assistant"),
+            "content": row.get("content", ""),
+            "time": metadata.get("time") or str(row.get("created_at", ""))[:16],
+        })
+    fresh["history"] = history
+
+    # Custom phrase rows belong only to the signed-in user. Built-ins remain in source code.
+    phrase_rows = client.table("custom_phrases").select("*").eq("user_id", user_id).order("created_at").execute().data or []
+    custom = []
+    for row in phrase_rows:
+        phrase_data = _from_json_text(row.get("phrase"), {})
+        if isinstance(phrase_data, dict):
+            en, zh = phrase_data.get("en", ""), phrase_data.get("zh", "")
+        else:
+            en, zh = str(phrase_data), ""
+        stages = [x for x in (row.get("relationship_stage") or "熟人,信任,亲密").split(",") if x]
+        custom.append({
+            "id": str(row.get("id")), "category": row.get("category") or "日常交流",
+            "keywords": [x.strip() for x in (row.get("situation") or "").split(",") if x.strip()],
+            "stages": stages, "en": en, "zh": zh, "active": bool(row.get("enabled", True)),
+            "priority": int(row.get("priority") or 50),
+            "cooldown_seconds": int(row.get("cooldown_seconds") or 0),
+            "rotation_group": row.get("rotation_group") or "",
+        })
+    fresh["custom_dialogues"] = custom
+
+    # Merge nested defaults so older or partial profiles remain safe to render.
+    for key in ("mission_profile", "relationship_profile", "personal_profile"):
+        base = copy.deepcopy(DEFAULT_MEMORY[key])
+        base.update(fresh.get(key, {}) if isinstance(fresh.get(key), dict) else {})
+        fresh[key] = base
+    return fresh
+
 
 def save_memory(memory):
-    # Keep only a compact, recent conversation history.
+    """Persist each part of the authenticated user's state to its dedicated RLS table."""
+    if DB_CLIENT is None or AUTH_USER_ID is None:
+        raise RuntimeError("No authenticated Supabase session")
+
     memory["history"] = memory.get("history", [])[-30:]
-    MEMORY_FILE.write_text(
-        json.dumps(memory, ensure_ascii=False, indent=2),
-        encoding="utf-8"
-    )
+    user_id = AUTH_USER_ID
+
+    # Profile metadata (no private conversation content here).
+    email = st.session_state.get("v21_user_email", "")
+    DB_CLIENT.table("profiles").upsert(
+        {"user_id": user_id, "email": email}, on_conflict="user_id"
+    ).execute()
+
+    # Key/value personal memories. Delete/reinsert is scoped to this auth user by RLS.
+    memory_values = {
+        "nickname": (memory.get("nickname", ""), "personal"),
+        "preferences": (memory.get("preferences", []), "personal"),
+        "shared_memories": (memory.get("shared_memories", []), "personal"),
+        "personal_profile": (memory.get("personal_profile", {}), "personal"),
+        "character_notes": (memory.get("character_notes", ""), "character"),
+        "relationship_profile": (memory.get("relationship_profile", {}), "relationship"),
+        "chat_count": (memory.get("chat_count", 0), "app"),
+        "last_topic": (memory.get("last_topic", ""), "app"),
+        "recent_reply_ids": (memory.get("recent_reply_ids", []), "app"),
+        "proactive_enabled": (memory.get("proactive_enabled", True), "app"),
+        "proactive_frequency": (memory.get("proactive_frequency", "偶尔"), "app"),
+    }
+    DB_CLIENT.table("user_memories").delete().eq("user_id", user_id).execute()
+    memory_rows = [
+        {"user_id": user_id, "memory_key": key, "memory_value": _json_text(value), "category": category}
+        for key, (value, category) in memory_values.items()
+    ]
+    if memory_rows:
+        DB_CLIENT.table("user_memories").insert(memory_rows).execute()
+
+    # Relationship state is a one-row-per-user upsert.
+    relation = memory.get("relationship_profile", {})
+    trust_score = int(memory.get("trust_score", _trust_score(relation.get("trust_level", "逐步建立"))))
+    intimacy_score = max(0, min(100, int(memory.get("intimacy_score", 0))))
+    stage = memory.get("relationship_stage", "熟人")
+    previous = memory.get("_db_relationship_snapshot") or {"stage": stage, "intimacy": intimacy_score, "trust": trust_score}
+    DB_CLIENT.table("relationship_state").upsert({
+        "user_id": user_id,
+        "relationship_stage": stage,
+        "intimacy_score": intimacy_score,
+        "trust_level": max(0, min(100, trust_score)),
+        "growth_enabled": bool(memory.get("growth_enabled", True)),
+        "growth_speed": memory.get("growth_speed", "标准"),
+        "auto_promotion": bool(memory.get("auto_promotion", True)),
+        "notes": relation.get("notes", ""),
+    }, on_conflict="user_id").execute()
+    if (previous.get("stage") != stage or previous.get("intimacy") != intimacy_score or previous.get("trust") != trust_score):
+        DB_CLIENT.table("relationship_events").insert({
+            "user_id": user_id,
+            "event_type": "manual_or_chat_update",
+            "intimacy_change": intimacy_score - int(previous.get("intimacy", intimacy_score)),
+            "trust_change": trust_score - int(previous.get("trust", trust_score)),
+            "description": f"关系状态更新：{previous.get('stage', stage)} → {stage}；亲密度 {intimacy_score}；信任度 {trust_score}。",
+        }).execute()
+    memory["_db_relationship_snapshot"] = {"stage": stage, "intimacy": intimacy_score, "trust": trust_score}
+
+    # Keep one active task dossier for the current V1.6 interface.
+    mission = memory.get("mission_profile", DEFAULT_MEMORY["mission_profile"])
+    task_payload = {
+        "user_id": user_id,
+        "title": mission.get("name", "待命 / STANDBY"),
+        "current_task": mission.get("objective", ""),
+        "location": mission.get("location", "未指定"),
+        "status": mission.get("status", "待命"),
+        "objectives": [],
+        "notes": mission.get("notes", ""),
+        "task_log": mission.get("records", []),
+    }
+    task_id = memory.get("_task_dossier_id")
+    if task_id:
+        DB_CLIENT.table("task_dossiers").update(task_payload).eq("id", task_id).eq("user_id", user_id).execute()
+        still_exists = DB_CLIENT.table("task_dossiers").select("id").eq("id", task_id).eq("user_id", user_id).limit(1).execute().data or []
+        if not still_exists:
+            task_id = None
+    if not task_id:
+        # V1.6 exposes one active dossier, so avoid accumulating obsolete rows.
+        DB_CLIENT.table("task_dossiers").delete().eq("user_id", user_id).execute()
+        inserted = DB_CLIENT.table("task_dossiers").insert(task_payload).execute().data or []
+        if inserted:
+            task_id = inserted[0].get("id")
+        memory["_task_dossier_id"] = task_id
+
+    # User-owned phrase copies only; the protected built-in library is never written here.
+    DB_CLIENT.table("custom_phrases").delete().eq("user_id", user_id).execute()
+    phrase_rows = []
+    for item in memory.get("custom_dialogues", []):
+        # Keep a stable UUID so phrase IDs and recent-reply cooldowns survive reloads.
+        try:
+            phrase_id = str(uuid.UUID(str(item.get("id", ""))))
+        except (ValueError, TypeError, AttributeError):
+            phrase_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "krueger-custom-phrase:" + str(item.get("id", uuid.uuid4()))))
+        item["id"] = phrase_id
+        phrase_rows.append({
+            "id": phrase_id,
+            "user_id": user_id,
+            "category": item.get("category", "日常交流"),
+            "situation": ",".join(item.get("keywords", [])),
+            "relationship_stage": ",".join(item.get("stages") or ["熟人", "信任", "亲密"]),
+            "phrase": _json_text({"en": item.get("en", ""), "zh": item.get("zh", "")}),
+            "enabled": bool(item.get("active", True)),
+            "priority": int(item.get("priority", 50)),
+            "cooldown_seconds": int(item.get("cooldown_seconds", 0)),
+            "rotation_group": item.get("rotation_group", item.get("category", "")),
+        })
+    if phrase_rows:
+        DB_CLIENT.table("custom_phrases").insert(phrase_rows).execute()
+
+    # Replace only this user's recent chat window; RLS blocks cross-account access.
+    DB_CLIENT.table("chat_messages").delete().eq("user_id", user_id).execute()
+    chat_rows = []
+    for item in memory["history"]:
+        chat_rows.append({
+            "user_id": user_id,
+            "role": item.get("role", "assistant"),
+            "content": item.get("content", ""),
+            "metadata": {"time": item.get("time", "")},
+        })
+    if chat_rows:
+        DB_CLIENT.table("chat_messages").insert(chat_rows).execute()
 
 def add_history(memory, role, content):
     memory.setdefault("history", []).append({
@@ -397,6 +629,51 @@ def render_message(role, content):
             unsafe_allow_html=True
         )
 
+def _get_secret(name):
+    try:
+        value = st.secrets.get(name)
+        if value:
+            return str(value)
+    except Exception:
+        pass
+    return os.environ.get(name, "")
+
+def _auth_client():
+    from supabase import create_client
+    url = _get_secret("SUPABASE_URL")
+    key = _get_secret("SUPABASE_KEY")
+    if not url or not key:
+        return None
+    return create_client(url, key)
+
+def _render_login():
+    st.markdown('<div class="hero"><div class="terminal-kicker">CHIMERA // PRIVATE ACCESS</div><h1>KRUEGER V2.1</h1><div class="hero-sub">AUTHENTICATED PERSONNEL ONLY</div></div>', unsafe_allow_html=True)
+    st.info("V2.1 使用独立账号保存私人聊天与档案。账号由管理员通过 Supabase 邀请创建；此页面不开放公开注册。")
+    client = _auth_client()
+    if client is None:
+        st.error("尚未配置 Supabase。请在 Streamlit Secrets 中设置 SUPABASE_URL 和 SUPABASE_KEY。")
+        st.stop()
+    with st.form("v21_login_form"):
+        email = st.text_input("邮箱 / EMAIL", autocomplete="email")
+        password = st.text_input("密码 / PASSWORD", type="password", autocomplete="current-password")
+        submitted = st.form_submit_button("登录 / AUTHENTICATE", use_container_width=True)
+    if submitted:
+        try:
+            response = client.auth.sign_in_with_password({"email": email.strip(), "password": password})
+            if not response.user or not response.session:
+                st.error("登录未完成，请检查账号信息或联系管理员。")
+            else:
+                st.session_state.v21_access_token = response.session.access_token
+                st.session_state.v21_refresh_token = response.session.refresh_token
+                st.session_state.v21_user_id = str(response.user.id)
+                st.session_state.v21_user_email = response.user.email or email.strip()
+                st.session_state.v21_client = client
+                st.rerun()
+        except Exception:
+            st.error("登录失败。请检查邮箱、密码及账号邀请状态。")
+    st.caption("账号邀请由系统管理员在 Supabase Authentication → Users 中发送。请勿在聊天中分享密码或密钥。")
+    st.stop()
+
 st.set_page_config(page_title="KRUEGER // Tactical Terminal", page_icon="🕶️", layout="wide")
 st.markdown("""
 <style>
@@ -542,8 +819,29 @@ def dialogue_dialog():
                 save_memory(memory)
                 st.rerun()
 
+# V2.1 authentication gate. No shared local JSON fallback is permitted.
+if not st.session_state.get("v21_user_id") or not st.session_state.get("v21_client"):
+    _render_login()
+
+try:
+    DB_CLIENT = st.session_state.v21_client
+    DB_CLIENT.auth.set_session(
+        st.session_state.v21_access_token,
+        st.session_state.v21_refresh_token,
+    )
+    AUTH_USER_ID = st.session_state.v21_user_id
+except Exception:
+    for key in ("v21_user_id", "v21_client", "v21_access_token", "v21_refresh_token"):
+        st.session_state.pop(key, None)
+    st.warning("登录会话已失效，请重新登录。")
+    st.rerun()
+
 if "memory" not in st.session_state:
-    st.session_state.memory = load_memory()
+    try:
+        st.session_state.memory = load_memory(DB_CLIENT, AUTH_USER_ID)
+    except Exception:
+        st.error("无法读取个人数据。请确认原有七张表及其 RLS 策略已正确建立。")
+        st.stop()
 if "chat" not in st.session_state:
     st.session_state.chat = st.session_state.memory.get("history", [])
 
@@ -551,8 +849,18 @@ memory = st.session_state.memory
 
 with st.sidebar:
     st.markdown('<div class="terminal-kicker">CHIMERA // FIELD INTERFACE</div>', unsafe_allow_html=True)
+    st.caption("SIGNED IN · " + str(st.session_state.get("v21_user_email", "PERSONNEL")))
+    if st.button("退出登录 / SIGN OUT", use_container_width=True):
+        try:
+            DB_CLIENT.auth.sign_out()
+        except Exception:
+            pass
+        for key in list(st.session_state.keys()):
+            if key.startswith("v21_") or key in ("memory", "chat"):
+                st.session_state.pop(key, None)
+        st.rerun()
     st.title("🕶️ KRUEGER")
-    st.caption("SABASTIAN JOSEF KRUEGER · V1.62 OFFLINE BUILD")
+    st.caption("SABASTIAN JOSEF KRUEGER · V2.1 PRIVATE BUILD")
     st.markdown("---")
     st.markdown("**DOSSIER ACCESS / 档案入口**")
     if st.button("任务档案 / MISSION",use_container_width=True): mission_dialog()
@@ -630,4 +938,4 @@ with info_col:
     if st.button("管理话术副本 ↗", use_container_width=True): dialogue_dialog()
 
 st.markdown("---")
-st.markdown('<div class="small-note">KRUEGER // TACTICAL TERMINAL V1.62 &nbsp; · &nbsp; EXPANDED RULE-BASED OFFLINE DIALOGUE BUILD &nbsp; · &nbsp; 不连接 API。当前记忆保存在 data/krueger_memory.json；Streamlit Cloud 重启后可能丢失。</div>', unsafe_allow_html=True)
+st.markdown('<div class="small-note">KRUEGER // TACTICAL TERMINAL V2.1 PRIVATE BUILD &nbsp; · &nbsp; SUPABASE AUTH + ROW LEVEL SECURITY &nbsp; · &nbsp; 每位用户的数据独立保存。</div>', unsafe_allow_html=True)
