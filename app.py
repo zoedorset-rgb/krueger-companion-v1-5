@@ -124,6 +124,18 @@ PROACTIVE_TOPICS = {
     ],
 }
 
+def _growth_speed_to_db(value):
+    """Translate the UI label to the database CHECK-constraint value."""
+    return {"慢": "slow", "标准": "standard", "快": "fast",
+            "slow": "slow", "standard": "standard", "fast": "fast"}.get(str(value), "standard")
+
+
+def _growth_speed_from_db(value):
+    """Translate the database value back to the Chinese UI label."""
+    return {"slow": "慢", "standard": "标准", "fast": "快",
+            "慢": "慢", "标准": "标准", "快": "快"}.get(str(value), "标准")
+
+
 def _trust_label(value):
     try:
         score = int(value or 0)
@@ -187,7 +199,7 @@ def load_memory(client, user_id):
         fresh["intimacy_score"] = int(rel.get("intimacy_score") or 0)
         fresh["trust_score"] = int(rel.get("trust_level") or 0)
         fresh["growth_enabled"] = bool(rel.get("growth_enabled", True))
-        fresh["growth_speed"] = rel.get("growth_speed") or "标准"
+        fresh["growth_speed"] = _growth_speed_from_db(rel.get("growth_speed") or "standard")
         fresh["auto_promotion"] = bool(rel.get("auto_promotion", True))
         fresh.setdefault("relationship_profile", {})["trust_level"] = _trust_label(rel.get("trust_level"))
         if rel.get("notes"):
@@ -301,7 +313,7 @@ def save_memory(memory):
         "intimacy_score": intimacy_score,
         "trust_level": max(0, min(100, trust_score)),
         "growth_enabled": bool(memory.get("growth_enabled", True)),
-        "growth_speed": memory.get("growth_speed", "标准"),
+        "growth_speed": _growth_speed_to_db(memory.get("growth_speed", "标准")),
         "auto_promotion": bool(memory.get("auto_promotion", True)),
         "notes": relation.get("notes", ""),
     }, on_conflict="user_id").execute()
