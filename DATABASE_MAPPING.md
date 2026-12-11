@@ -1,13 +1,13 @@
-# V2.1 database mapping
+# V2.2 Database Mapping
 
-| Existing table | Program data |
+| Existing table | V2.2 use |
 |---|---|
-| `profiles` | authenticated user's email/profile row |
-| `chat_messages` | recent 30 chat messages; `metadata.time` preserves display time |
-| `user_memories` | nickname, preferences, shared memories, personal profile, character notes, relationship profile and small app preferences as JSON text values |
-| `relationship_state` | relationship stage, intimacy score, trust score, growth flags/speed, notes |
-| `relationship_events` | recorded relationship state changes |
-| `task_dossiers` | the active mission dossier (the current interface has one active dossier) |
-| `custom_phrases` | user-owned custom phrase copies; built-in phrases are never written here |
+| `profiles` | Authenticated user's email/profile row |
+| `chat_messages` | Recent 30 chat messages |
+| `user_memories` | Nickname, preferences, shared memories, profiles, character notes, growth daily counters and recent interaction signatures |
+| `relationship_state` | Relationship stage, intimacy score, trust score, growth enabled/speed, auto promotion and notes |
+| `relationship_events` | Per-user relationship score/stage change history |
+| `task_dossiers` | Active mission dossier |
+| `custom_phrases` | User-owned custom phrase copies; built-in phrases remain read-only in source |
 
-The app does not reference or require `user_app_state`. All table operations use the authenticated Supabase client and are expected to be constrained by the existing RLS policies.
+No new table or SQL migration is required. All reads/writes remain scoped to the authenticated user and protected by the existing `auth.uid() = user_id` RLS policies.

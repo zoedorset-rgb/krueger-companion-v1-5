@@ -1,46 +1,24 @@
-# KRUEGER // Tactical Terminal V2.1 — Existing-Schema Private Build
+# KRUEGER // Tactical Terminal V2.2 — Full 700 Preset Build
 
-本构建是 V2.1 多用户底层改造阶段包。它以 V1.62 的真实源码为基础，保留现有聊天规则、角色资料、档案浮窗和自定义话术管理，并改为使用用户已经建立的 Supabase 七张表。
+## V2.2 内容
+- 亲密度与信任度分别按有效聊天互动自动增长，也可手动调整。
+- 自动成长开关、慢/标准/快三档速度、自动/手动晋升。
+- 关系阶段：熟人 0–29、信任 30–69、亲密 70–100（按亲密度判定）。
+- 关系变化历史复用现有 relationship_events 表。
+- 新增 **700 条双语只读预设**，七类各100条：日常交流、任务交流、关系互动、私人话题、情绪反应、主动话题、特殊互动。
+- 每条包含情境、关键词、关系阶段、优先级、冷却和轮换组。
+- 短输入按关系阶段轮换回复，扩大近期回复去重窗口。
+- 保留原始话术库、自定义话术副本、聊天档案和 Supabase 多用户隔离。
 
-## 本阶段范围
-- Supabase 邮箱登录；应用界面不提供公开注册。
-- 私人数据分别写入 `profiles`、`chat_messages`、`user_memories`、`relationship_state`、`relationship_events`、`task_dossiers`、`custom_phrases`。
-- 不再读写本地共享 JSON，也不再依赖 `user_app_state`。
-- 使用 Publishable key 与当前登录用户的 Auth JWT；数据库 RLS 是最终访问控制。
-- 原始内置话术保留在程序代码中，只读；用户自定义话术保存在 `custom_phrases`。
-- 旧版聊天和记忆不迁移；每个账号首次登录时建立空白个人数据。
+## 数据库与部署
+不需要新增 SQL 或重建表。沿用现有七张表、RLS 和 Streamlit Secrets。不要删除数据库或账号。将 app.py、requirements.txt、README.md、DATABASE_MAPPING.md 上传 GitHub 根目录覆盖，等待 Streamlit 自动部署。
 
-## 数据库
-**不需要运行新的建表 SQL。** 本程序对应你此前已经创建的七张表及其字段。不要删除这些表，也不要执行旧 Phase 1 包中的 `supabase_v21_setup.sql`（该文件属于先前错误采用 `user_app_state` 的构建）。
+## 验收
+1. 登录后打开关系成长设置，修改亲密度/信任度并保存。
+2. 检查自动成长开关、速度和晋升选项。
+3. 发送不同的有效互动内容，检查关系变化；短时间重复同一消息和单字不应刷成长。
+4. 连续输入相同单字，检查短回复轮换。
+5. 使用第二账号登录，确认看不到第一账号数据。
 
-请确认七张表都已启用 RLS，并且策略限制 `auth.uid() = user_id`。程序本身不使用 service_role / Secret key 绕过 RLS。
-
-## Streamlit Secrets
-在 Streamlit Cloud 应用设置的 Secrets 中配置：
-
-```toml
-SUPABASE_URL = "https://YOUR-PROJECT.supabase.co"
-SUPABASE_KEY = "sb_publishable_..."
-```
-
-只使用 Publishable key；绝不要把 Secret / service_role key 放入应用或 GitHub。
-
-## 邀请用户
-在 Supabase → Authentication → Users 中由管理员邀请用户。正式部署前关闭公开注册入口，并配置可靠 SMTP 与邮件验证。登录页没有注册表单，但关闭 Supabase 的公开注册开关仍然必要。
-
-## 本地运行
-```bash
-pip install -r requirements.txt
-streamlit run app.py
-```
-
-## 必须完成的安全测试
-1. 邀请并登录测试账号 A，写入聊天和档案。
-2. 退出，登录测试账号 B，确认 A 的数据不可见。
-3. B 写入自己的记录，退出后重新登录 A，确认 A 只能看到 A 自己的数据。
-4. 使用 A 的 JWT 查询或尝试写入 B 的 `user_id`，应分别返回空结果或被 RLS 拒绝。
-
-只有完成双账号实测后，才应把应用分享给其他用户。Supabase 项目所有者仍拥有数据库管理权限，RLS 不代表阻止项目所有者访问数据库。
-
-## 尚未完成的后续版本工作
-本包不包含承诺中的 700 条新增预设话术，也不包含完整动态亲密度成长界面；这些属于后续阶段。当前对话仍是规则匹配程序，不是真正的生成式 AI。
+## 限制
+本程序是离线规则匹配，不是 LLM；关系成长依赖关键词和消息特征，不具备完整语义理解。主动话题只在用户操作时触发，不会在后台无人操作时自主发消息。
