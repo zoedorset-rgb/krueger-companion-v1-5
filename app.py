@@ -32,6 +32,27 @@ DEFAULT_MEMORY = {
     "chat_count": 0,
     "history": [],
     "last_topic": "",
+    "mission_profile": {
+        "name": "待命 / STANDBY",
+        "location": "未指定",
+        "objective": "等待新的任务指令。",
+        "status": "待命",
+        "notes": "",
+        "records": [
+            "2018 · NIGHTINGALE：莫桑比克行动相关档案。",
+            "CHIMERA · CONTRACT：加入 Chimera 后参与多项雇佣任务。",
+            "VERDANSK · COUNTERTERROR：维尔丹斯克反恐行动记录。",
+        ],
+    },
+    "relationship_profile": {
+        "known_since": "已经认识一段时间",
+        "trust_level": "逐步建立",
+        "important_events": [],
+        "unresolved_issues": "",
+        "notes": "",
+    },
+    "personal_profile": {"habits": "", "important_memories": ""},
+    "character_notes": "",
 }
 
 PERSONALITY = {
@@ -55,6 +76,11 @@ def load_memory():
             data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
             merged = DEFAULT_MEMORY.copy()
             merged.update(data)
+            # Merge nested profiles so older V1.5 memory files remain compatible.
+            for key in ("mission_profile", "relationship_profile", "personal_profile"):
+                base = DEFAULT_MEMORY[key].copy()
+                base.update(data.get(key, {}) if isinstance(data.get(key), dict) else {})
+                merged[key] = base
             return merged
         except Exception:
             pass
@@ -279,8 +305,59 @@ section[data-testid="stSidebar"] * {color:var(--text);}
 .small-note {color:#788576; font-size:0.78rem;}
 hr {border-color:#29372c !important;}
 @media (max-width:700px) {.block-container{padding-left:1rem;padding-right:1rem}.hero{padding:16px}}
+div[data-testid="stDialog"] [role="dialog"]{max-width:min(760px,94vw);max-height:88vh;overflow-y:auto;}
+@media(max-width:700px){div[data-testid="stDialog"] [role="dialog"]{width:94vw;max-width:94vw;margin:3vh auto;}}
 </style>
 """, unsafe_allow_html=True)
+
+@st.dialog("任务档案 / MISSION PROFILE", width="large")
+def mission_dialog():
+    data = memory.get("mission_profile", DEFAULT_MEMORY["mission_profile"]).copy()
+    with st.form("v16_mission_form"):
+        name = st.text_input("当前任务名称", data.get("name", ""))
+        location = st.text_input("地点", data.get("location", ""))
+        statuses = ["待命", "准备中", "执行中", "已完成", "中止"]
+        status = st.selectbox("状态", statuses, index=statuses.index(data.get("status", "待命")) if data.get("status", "待命") in statuses else 0)
+        objective = st.text_area("目标", data.get("objective", ""), height=90)
+        notes = st.text_area("备注", data.get("notes", ""), height=90)
+        records = st.text_area("任务记录（每行一条）", "\n".join(data.get("records", [])), height=120)
+        a,b=st.columns(2); save=a.form_submit_button("保存修改",use_container_width=True); cancel=b.form_submit_button("取消",use_container_width=True)
+    if save:
+        memory["mission_profile"]={"name":name.strip(),"location":location.strip(),"status":status,"objective":objective.strip(),"notes":notes.strip(),"records":[x.strip() for x in records.splitlines() if x.strip()]}; save_memory(memory); st.rerun()
+
+@st.dialog("关系档案 / RELATIONSHIP PROFILE", width="large")
+def relationship_dialog():
+    data=memory.get("relationship_profile",DEFAULT_MEMORY["relationship_profile"]).copy(); stages=["熟人","信任","亲密"]; trusts=["尚在观察","逐步建立","稳定信任","高度信任"]
+    with st.form("v16_relationship_form"):
+        stage=st.selectbox("关系阶段",stages,index=stages.index(memory.get("relationship_stage","熟人")) if memory.get("relationship_stage","熟人") in stages else 0)
+        known=st.text_input("认识时间 / 关系起点",data.get("known_since","已经认识一段时间"))
+        trust=st.selectbox("信任状态",trusts,index=trusts.index(data.get("trust_level","逐步建立")) if data.get("trust_level","逐步建立") in trusts else 1)
+        events=st.text_area("重要共同事件（每行一条）","\n".join(data.get("important_events",[])),height=100)
+        issues=st.text_area("尚未解决的矛盾",data.get("unresolved_issues",""),height=80)
+        notes=st.text_area("关系备注",data.get("notes",""),height=90)
+        a,b=st.columns(2); save=a.form_submit_button("保存修改",use_container_width=True); cancel=b.form_submit_button("取消",use_container_width=True)
+    if save:
+        memory["relationship_stage"]=stage; memory["relationship_profile"]={"known_since":known.strip(),"trust_level":trust,"important_events":[x.strip() for x in events.splitlines() if x.strip()],"unresolved_issues":issues.strip(),"notes":notes.strip()}; save_memory(memory); st.rerun()
+
+@st.dialog("个人记忆 / PERSONAL MEMORY", width="large")
+def personal_dialog():
+    data=memory.get("personal_profile",DEFAULT_MEMORY["personal_profile"]).copy()
+    with st.form("v16_personal_form"):
+        nickname=st.text_input("常用昵称",memory.get("nickname",""))
+        preferences=st.text_area("偏好（每行一条）","\n".join(memory.get("preferences",[])),height=100)
+        habits=st.text_area("个人习惯",data.get("habits",""),height=90)
+        shared=st.text_area("重要聊天记忆 / 共同经历（每行一条）","\n".join(memory.get("shared_memories",[])),height=110)
+        a,b=st.columns(2); save=a.form_submit_button("保存修改",use_container_width=True); cancel=b.form_submit_button("取消",use_container_width=True)
+    if save:
+        memory["nickname"]=nickname.strip(); memory["preferences"]=[x.strip() for x in preferences.splitlines() if x.strip()]; memory["shared_memories"]=[x.strip() for x in shared.splitlines() if x.strip()]; memory["personal_profile"]={"habits":habits.strip(),"important_memories":"\n".join(memory["shared_memories"])}; save_memory(memory); st.rerun()
+
+@st.dialog("角色备注 / CHARACTER NOTES", width="large")
+def notes_dialog():
+    with st.form("v16_notes_form"):
+        notes=st.text_area("补充互动规则、长期行为要求、特殊注意事项",memory.get("character_notes",""),height=230)
+        a,b=st.columns(2); save=a.form_submit_button("保存修改",use_container_width=True); cancel=b.form_submit_button("取消",use_container_width=True)
+    if save:
+        memory["character_notes"]=notes.strip(); save_memory(memory); st.rerun()
 
 if "memory" not in st.session_state:
     st.session_state.memory = load_memory()
@@ -292,44 +369,25 @@ memory = st.session_state.memory
 with st.sidebar:
     st.markdown('<div class="terminal-kicker">CHIMERA // FIELD INTERFACE</div>', unsafe_allow_html=True)
     st.title("🕶️ KRUEGER")
-    st.caption("SABASTIAN JOSEF KRUEGER · OFFLINE BUILD")
+    st.caption("SABASTIAN JOSEF KRUEGER · V1.6 OFFLINE BUILD")
     st.markdown("---")
-    st.markdown("**IDENTITY / 个人称呼**")
-    nickname_input = st.text_input("称呼", value=memory.get("nickname", ""), placeholder="输入你希望他使用的称呼")
-    if st.button("保存称呼 / SAVE", use_container_width=True):
-        memory["nickname"] = nickname_input.strip()
-        save_memory(memory)
-        st.success("称呼已保存。")
-
+    st.markdown("**DOSSIER ACCESS / 档案入口**")
+    if st.button("任务档案 / MISSION",use_container_width=True): mission_dialog()
+    if st.button("关系档案 / RELATIONSHIP",use_container_width=True): relationship_dialog()
+    if st.button("个人记忆 / PERSONAL",use_container_width=True): personal_dialog()
+    if st.button("角色备注 / CHARACTER NOTES",use_container_width=True): notes_dialog()
+    st.markdown("---")
     st.markdown("**RELATIONSHIP / 关系阶段**")
-    stages = ["熟人", "信任", "亲密"]
-    current_stage = memory.get("relationship_stage", "熟人")
-    stage_index = stages.index(current_stage) if current_stage in stages else 0
-    selected_stage = st.selectbox("关系阶段", stages, index=stage_index)
+    stages=["熟人","信任","亲密"]; current_stage=memory.get("relationship_stage","熟人"); idx=stages.index(current_stage) if current_stage in stages else 0
+    selected_stage=st.selectbox("关系阶段",stages,index=idx)
     if selected_stage != memory.get("relationship_stage"):
-        memory["relationship_stage"] = selected_stage
-        save_memory(memory)
-    st.caption("主动程度：" + PERSONALITY[selected_stage]["initiative"])
-    st.caption(PERSONALITY[selected_stage]["description"])
-
-    st.markdown("**RETAINED DATA / 已记录偏好**")
-    if memory.get("preferences"):
-        for item in memory["preferences"][-10:]:
-            st.write("· " + item)
-    else:
-        st.caption("暂无记录。可以告诉他“我喜欢……”")
-    st.markdown("---")
-    st.markdown("**DATA CONTROL / 数据管理**")
-    if st.button("清空当前聊天记录", use_container_width=True):
-        st.session_state.chat = []
-        memory["history"] = []
-        save_memory(memory)
-        st.rerun()
-    if st.button("清除全部记忆", use_container_width=True):
-        st.session_state.chat = []
-        st.session_state.memory = DEFAULT_MEMORY.copy()
-        save_memory(st.session_state.memory)
-        st.rerun()
+        memory["relationship_stage"]=selected_stage; save_memory(memory)
+    st.caption("主动程度："+PERSONALITY[selected_stage]["initiative"]); st.caption(PERSONALITY[selected_stage]["description"])
+    st.markdown("---"); st.markdown("**DATA CONTROL / 数据管理**")
+    if st.button("清空当前聊天记录",use_container_width=True):
+        st.session_state.chat=[]; memory["history"]=[]; save_memory(memory); st.rerun()
+    if st.button("清除全部记忆",use_container_width=True):
+        st.session_state.chat=[]; st.session_state.memory=DEFAULT_MEMORY.copy(); save_memory(st.session_state.memory); st.rerun()
 
 st.markdown('<div class="hero"><div class="terminal-kicker">CHIMERA PRIVATE MILITARY COMPANY &nbsp; // &nbsp; PERSONNEL FILE</div><h1>SABASTIAN JOSEF KRUEGER</h1><div class="hero-sub">AUSTRIAN · AGE 39 · CALLSIGN: KRUEGER</div><div style="margin-top:14px"><span class="status-pill">● SYSTEM READY</span> &nbsp; <span class="status-pill">● ENCRYPTED SESSION</span> &nbsp; <span class="status-pill">● OFFLINE MODE</span></div></div>', unsafe_allow_html=True)
 
@@ -356,7 +414,16 @@ with info_col:
     st.markdown('<div class="terminal-kicker">02 // PERSONNEL & FIELD LOG</div>', unsafe_allow_html=True)
     st.markdown('<div class="panel"><div class="panel-title">PERSONNEL DOSSIER / 人物档案</div><div class="metric">S. J. KRUEGER</div><div class="muted">身份：Chimera 雇佣兵<br>国籍：奥地利<br>年龄：39<br>身高：178 cm<br>体重：78 kg<br>发色：暗金色 · 瞳色：棕色</div><div class="panel-line"></div><div class="muted">面部常由网纱与内层面罩遮挡。胸前有俄罗斯双头鹰纹身。</div></div>', unsafe_allow_html=True)
     st.markdown(f'<div class="panel"><div class="panel-title">LIVE STATUS / 当前状态</div><div><span class="status-pill">● AVAILABLE</span></div><div class="panel-line"></div><div class="muted">RELATIONSHIP</div><div class="metric">{html.escape(memory.get("relationship_stage", "熟人"))}</div><div class="muted">INITIATIVE：{html.escape(PERSONALITY.get(memory.get("relationship_stage", "熟人"), PERSONALITY["熟人"])["initiative"])}</div><div class="panel-line"></div><div class="muted">CHAT RECORDS</div><div class="metric">{memory.get("chat_count", 0)}</div></div>', unsafe_allow_html=True)
-    st.markdown('<div class="panel"><div class="panel-title">FIELD RECORDS / 任务档案</div><div class="muted"><b style="color:#c5d4ad">2018 · NIGHTINGALE</b><br>莫桑比克行动相关档案。曾因此遭到拘捕，之后脱离 KSK。</div><div class="panel-line"></div><div class="muted"><b style="color:#c5d4ad">CHIMERA · CONTRACT</b><br>加入 Chimera 后参与多项雇佣任务。</div><div class="panel-line"></div><div class="muted"><b style="color:#c5d4ad">VERDANSK · COUNTERTERROR</b><br>维尔丹斯克反恐行动记录。</div><div class="panel-line"></div><div class="muted">档案仅展示既有人设背景，不代表当前正在执行任务。</div></div>', unsafe_allow_html=True)
+    mission=memory.get("mission_profile",DEFAULT_MEMORY["mission_profile"]); relation=memory.get("relationship_profile",DEFAULT_MEMORY["relationship_profile"]); personal=memory.get("personal_profile",DEFAULT_MEMORY["personal_profile"])
+    st.markdown('<div class="panel"><div class="panel-title">FIELD DOSSIER / 任务档案</div><div class="metric">'+html.escape(mission.get("name","待命"))+'</div><div class="muted">'+html.escape(mission.get("location","未指定"))+' · '+html.escape(mission.get("status","待命"))+'</div></div>',unsafe_allow_html=True)
+    if st.button("打开任务档案 ↗",use_container_width=True): mission_dialog()
+    st.markdown('<div class="panel"><div class="panel-title">RELATIONSHIP / 关系档案</div><div class="metric">'+html.escape(memory.get("relationship_stage","熟人"))+'</div><div class="muted">信任状态：'+html.escape(relation.get("trust_level","逐步建立"))+'<br>认识时间：'+html.escape(relation.get("known_since","已经认识一段时间"))+'</div></div>',unsafe_allow_html=True)
+    if st.button("打开关系档案 ↗",use_container_width=True): relationship_dialog()
+    st.markdown('<div class="panel"><div class="panel-title">PERSONAL MEMORY / 个人记忆</div><div class="metric">'+html.escape(memory.get("nickname") or "未设置昵称")+'</div><div class="muted">偏好：'+str(len(memory.get("preferences",[])))+' 条 · 共同记忆：'+str(len(memory.get("shared_memories",[])))+' 条</div></div>',unsafe_allow_html=True)
+    if st.button("打开个人记忆 ↗",use_container_width=True): personal_dialog()
+    note=memory.get("character_notes","").strip(); preview=(note[:55]+"…") if len(note)>55 else (note or "暂无补充备注")
+    st.markdown('<div class="panel"><div class="panel-title">CHARACTER NOTES / 角色备注</div><div class="muted">'+html.escape(preview)+'</div></div>',unsafe_allow_html=True)
+    if st.button("打开角色备注 ↗",use_container_width=True): notes_dialog()
 
 st.markdown("---")
-st.markdown('<div class="small-note">KRUEGER // TACTICAL TERMINAL V1.5 &nbsp; · &nbsp; RULE-BASED OFFLINE PROTOTYPE &nbsp; · &nbsp; 不连接 API。当前记忆保存在 data/krueger_memory.json；Streamlit Cloud 重启后可能丢失。</div>', unsafe_allow_html=True)
+st.markdown('<div class="small-note">KRUEGER // TACTICAL TERMINAL V1.6 &nbsp; · &nbsp; RULE-BASED OFFLINE PROTOTYPE &nbsp; · &nbsp; 不连接 API。当前记忆保存在 data/krueger_memory.json；Streamlit Cloud 重启后可能丢失。</div>', unsafe_allow_html=True)
