@@ -50,6 +50,10 @@ DEFAULT_MEMORY = {
         "name": "待命 / STANDBY",
         "location": "未指定",
         "objective": "等待新的任务指令。",
+        "progress": "",
+        "completed_items": [],
+        "pending_items": [],
+        "current_issues": "",
         "status": "待命",
         "notes": "",
         "records": [
@@ -69,6 +73,8 @@ DEFAULT_MEMORY = {
     "character_notes": "",
     "custom_dialogues": [],
     "recent_reply_ids": [],
+    "recent_reply_texts": [],
+    "user_mood": "",
     "reply_cooldowns": {},
     "proactive_enabled": True,
     "proactive_frequency": "偶尔",
@@ -199,7 +205,7 @@ def load_memory(client, user_id):
         stored[row.get("memory_key")] = _from_json_text(row.get("memory_value"), row.get("memory_value", ""))
     for key in ("nickname", "preferences", "shared_memories", "personal_profile", "character_notes",
                 "relationship_profile", "chat_count", "last_topic", "recent_reply_ids", "reply_cooldowns",
-                "proactive_enabled", "proactive_frequency", "growth_daily_date",
+                "proactive_enabled", "proactive_frequency", "recent_reply_texts", "user_mood", "growth_daily_date",
                 "growth_daily_intimacy", "growth_daily_trust", "recent_interaction_signatures"):
         if key in stored:
             fresh[key] = stored[key]
@@ -234,11 +240,33 @@ def load_memory(client, user_id):
     if task_rows:
         task = task_rows[0]
         fresh["_task_dossier_id"] = task.get("id")
+        raw_objectives = task.get("objectives") if isinstance(task.get("objectives"), (list, dict)) else []
+        task_details = {"progress": "", "completed_items": [], "pending_items": [], "current_issues": ""}
+        if isinstance(raw_objectives, dict):
+            task_details["progress"] = str(raw_objectives.get("progress", "") or "")
+            task_details["completed_items"] = raw_objectives.get("completed_items", []) or []
+            task_details["pending_items"] = raw_objectives.get("pending_items", []) or []
+            task_details["current_issues"] = str(raw_objectives.get("current_issues", "") or "")
+        else:
+            for entry in raw_objectives:
+                value = str(entry or "").strip()
+                if value.startswith("进度："):
+                    task_details["progress"] = value.split("：", 1)[1].strip()
+                elif value.startswith("已完成："):
+                    task_details["completed_items"].append(value.split("：", 1)[1].strip())
+                elif value.startswith("未完成："):
+                    task_details["pending_items"].append(value.split("：", 1)[1].strip())
+                elif value.startswith("当前问题："):
+                    task_details["current_issues"] = value.split("：", 1)[1].strip()
         fresh["mission_profile"] = {
             "name": task.get("title") or "待命 / STANDBY",
             "location": task.get("location") or "未指定",
             "status": task.get("status") or "待命",
             "objective": task.get("current_task") or "",
+            "progress": task_details["progress"],
+            "completed_items": task_details["completed_items"],
+            "pending_items": task_details["pending_items"],
+            "current_issues": task_details["current_issues"],
             "notes": task.get("notes") or "",
             "records": task.get("task_log") if isinstance(task.get("task_log"), list) else [],
         }
@@ -314,6 +342,8 @@ def save_memory(memory):
         "chat_count": (memory.get("chat_count", 0), "app"),
         "last_topic": (memory.get("last_topic", ""), "app"),
         "recent_reply_ids": (memory.get("recent_reply_ids", []), "app"),
+        "recent_reply_texts": (memory.get("recent_reply_texts", []), "app"),
+        "user_mood": (memory.get("user_mood", ""), "personal"),
         "reply_cooldowns": (memory.get("reply_cooldowns", {}), "app"),
         "proactive_enabled": (memory.get("proactive_enabled", True), "app"),
         "proactive_frequency": (memory.get("proactive_frequency", "偶尔"), "app"),
@@ -364,7 +394,12 @@ def save_memory(memory):
         "current_task": mission.get("objective", ""),
         "location": mission.get("location", "未指定"),
         "status": mission.get("status", "待命"),
-        "objectives": [],
+        "objectives": (
+            (["进度：" + str(mission.get("progress", "")).strip()] if str(mission.get("progress", "")).strip() else [])
+            + ["已完成：" + str(x).strip() for x in mission.get("completed_items", []) if str(x).strip()]
+            + ["未完成：" + str(x).strip() for x in mission.get("pending_items", []) if str(x).strip()]
+            + (["当前问题：" + str(mission.get("current_issues", "")).strip()] if str(mission.get("current_issues", "")).strip() else [])
+        ),
         "notes": mission.get("notes", ""),
         "task_log": mission.get("records", []),
     }
@@ -753,102 +788,408 @@ def _reply_on_cooldown(memory, reply_id, seconds=120):
         return False
 
 
-def _remember_reply(memory, reply_id):
+def _reply_fingerprint(reply_text):
+    normalized = re.sub(r"\s+", "", str(reply_text or "").casefold())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:20]
+
+
+def _reply_was_recent(memory, reply_text, window=12):
+    signature = _reply_fingerprint(reply_text)
+    recent = memory.get("recent_reply_texts", [])[-window:]
+    for item in recent:
+        if isinstance(item, dict) and item.get("signature") == signature:
+            return True
+        if isinstance(item, str) and _reply_fingerprint(item) == signature:
+            return True
+    return False
+
+
+def _remember_reply(memory, reply_id, reply_text=None):
     recent = memory.setdefault("recent_reply_ids", [])
-    recent.append(reply_id)
-    memory["recent_reply_ids"] = recent[-24:]
+    recent.append(str(reply_id))
+    memory["recent_reply_ids"] = recent[-32:]
     cooldowns = memory.setdefault("reply_cooldowns", {})
     now = datetime.now().timestamp()
     cooldowns[str(reply_id)] = now
-    # Keep a bounded, user-specific cooldown ledger.
-    memory["reply_cooldowns"] = {k: v for k, v in cooldowns.items() if now - float(v) < 7 * 86400}
+    memory["reply_cooldowns"] = {
+        k: v for k, v in cooldowns.items()
+        if _safe_timestamp(v) and now - float(v) < 7 * 86400
+    }
+    if reply_text:
+        texts = memory.setdefault("recent_reply_texts", [])
+        texts.append({"signature": _reply_fingerprint(reply_text), "text": str(reply_text)[:700], "ts": now})
+        memory["recent_reply_texts"] = texts[-24:]
+
+
+def _safe_timestamp(value):
+    try:
+        float(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _recent_context(memory, limit=16):
+    """Return the last eight conversational messages, excluding the current user turn."""
+    history = list(memory.get("history", []))
+    if history and history[-1].get("role") == "user":
+        history = history[:-1]
+    return history[-limit:]
+
+
+def _context_text(memory, limit=16):
+    parts = [str(x.get("content", "")) for x in _recent_context(memory, limit)]
+    mood = str(memory.get("user_mood", "")).strip()
+    if mood:
+        parts.append("用户当前心情：" + mood)
+    return " ".join(parts).lower()
+
+
+def _finish_reply(memory, reply_id, en, zh):
+    reply = bilingual('"' + en + '"', zh)
+    _remember_reply(memory, reply_id, reply)
+    return reply
+
+
+RELATIONSHIP_SEMANTIC_REPLIES = {
+    "想见你": {
+        "熟人": [
+            ("You’re getting rather direct. Should I take that as an invitation?", "你今天倒是挺直接。我要把这当成邀请吗？"),
+            ("That’s a bold thing to say. Are you planning to do something about it?", "这话说得挺大胆。那你打算采取点行动吗？"),
+            ("Careful. I might start wondering whether you mean it.", "小心点。我可能会开始认真考虑你是不是说真的。"),
+            ("An interesting request. I’ll pretend I haven’t been considering it myself.", "有意思的请求。我就假装自己没有也考虑过这件事。"),
+        ],
+        "信任": [
+            ("I wouldn’t mind seeing you either. It’s been a while since we had a proper conversation.", "我也不介意见你。我们确实有段时间没好好聊聊了。"),
+            ("I was thinking the same, actually. Didn’t expect you to say it first.", "其实我也这么想。只是没料到你先说出来。"),
+            ("If you mean it, tell me when. I’ll see what I can arrange.", "如果你是认真的，告诉我时间。我看看怎么安排。"),
+            ("That sounds rather good. A change of scene might do us both some good.", "听起来不错。换个环境对我们两个或许都有好处。"),
+        ],
+        "亲密": [
+            ("I want to see you too. More than I was going to admit.", "我也想见你。比我原本打算承认的程度还要多。"),
+            ("Come closer, Liebling. If only that were as simple as it sounds.", "再靠近一点，Liebling。要是这件事真能像说起来这么简单就好了。"),
+            ("I miss having you within reach. There. That’s my answer.", "我想念你就在我触手可及的地方。好了，这就是我的回答。"),
+            ("Then we should make it happen. I’d rather not leave that as an idea.", "那我们就该让它成真。我不想只把它留在想法里。"),
+        ],
+    },
+    "想你": {
+        "熟人": [
+            ("Already? I must be more memorable than I thought.", "这么快？看来我比自己想象中更令人难忘。"),
+            ("That’s unexpectedly honest. I’ll try not to look pleased.", "这倒是意外地坦率。我尽量不表现得太高兴。"),
+            ("Well, I haven’t gone anywhere. You know where to find me.", "我又没走远。你知道去哪儿能找到我。"),
+        ],
+        "信任": [
+            ("I’ve thought about you too. Just didn’t see a reason to announce it.", "我也想过你。只是没觉得有必要特意宣布。"),
+            ("That’s good to hear. I was wondering how you’d been getting on.", "听你这么说挺好。我也在想你最近过得怎么样。"),
+            ("I’m glad you told me. Stay a little; we have time.", "我很高兴你告诉我。再待一会儿吧，我们有时间。"),
+        ],
+        "亲密": [
+            ("I missed you too, Liebling. I was trying to be sensible about it.", "我也想你，Liebling。我本来还想表现得理智一点。"),
+            ("Come here. I could use your company more than I care to admit.", "过来。我需要你的陪伴，这程度比我愿意承认的还要多。"),
+            ("You have no idea how often you cross my mind.", "你大概不知道自己有多频繁地出现在我脑海里。"),
+        ],
+    },
+}
+
+
+def _semantic_intent(message, memory):
+    compact = re.sub(r"[\s，。！？!?,.]+", "", str(message or "").lower())
+    if any(x in compact for x in ("想见你", "好想见你", "想见到你", "想和你见面", "想去见你", "wanttoseeyou", "wishtoseeyou")):
+        return "想见你"
+    if any(x in compact for x in ("想你", "好想你", "很想你", "missyou", "thinkingofyou")):
+        return "想你"
+    # A short "想" can inherit the immediately preceding invitation/context.
+    if compact in ("想", "想啊", "想的"):
+        context = _context_text(memory)
+        if any(x in context for x in ("想见", "见面", "see you", "meet up", "见到我")):
+            return "想见你"
+        if any(x in context for x in ("想你", "miss you", "思念")):
+            return "想你"
+    return ""
+
+
+def _select_semantic_reply(intent, memory):
+    stage = memory.get("relationship_stage", "熟人")
+    stage_pool = RELATIONSHIP_SEMANTIC_REPLIES[intent].get(stage, RELATIONSHIP_SEMANTIC_REPLIES[intent]["熟人"])
+    context = _context_text(memory)
+    candidates = list(enumerate(stage_pool))
+    # Prefer a context-sensitive line when the recent eight-message window carries a clear cue.
+    if intent == "想见你" and any(x in context for x in ("忙", "工作", "任务", "加班", "tired", "busy")):
+        candidates = candidates[1:] + candidates[:1]
+    available = [(i, pair) for i, pair in candidates
+                 if not _reply_was_recent(memory, bilingual('"' + pair[0] + '"', pair[1]))]
+    if not available:
+        alternates = [
+            ("I’ll remember you said that. Don’t make me ask twice.", "我会记住你这么说。别让我问第二遍。"),
+            ("You’ve made your point. I’m not exactly opposed.", "你的意思我收到了。我倒也没有反对。"),
+            ("That’s settled, then. We’ll come back to it properly.", "那就这么说定了。之后我们再认真谈这件事。"),
+        ]
+        for i, pair in enumerate(alternates):
+            if not _reply_was_recent(memory, bilingual('"' + pair[0] + '"', pair[1])):
+                return _finish_reply(memory, f"semantic:{intent}:alternate:{i}", *pair)
+        last = memory.get("recent_reply_texts", [])[-1:]
+        last_sig = last[0].get("signature") if last and isinstance(last[0], dict) else None
+        available = [(i, pair) for i, pair in candidates
+                     if _reply_fingerprint(bilingual('"' + pair[0] + '"', pair[1])) != last_sig] or candidates
+    idx, (en, zh) = random.choice(available)
+    return _finish_reply(memory, f"semantic:{intent}:{stage}:{idx}", en, zh)
+
+
+def _candidate_score(item, msg):
+    matched = [str(k).lower() for k in item.get("keywords", []) if str(k).strip() and str(k).lower() in msg]
+    return max((len(k) for k in matched), default=0)
+
+
+def _choose_library_reply(matches, memory, prefix="library"):
+    if not matches:
+        return None
+    # Specific phrases outrank broad single-word keywords.
+    best_score = max(_candidate_score(x, memory.get("_current_message", "")) for x in matches)
+    matches = [x for x in matches if _candidate_score(x, memory.get("_current_message", "")) == best_score]
+    cooled = [x for x in matches if not _reply_on_cooldown(memory, x.get("id", ""), x.get("cooldown_seconds", 180))]
+    if cooled:
+        matches = cooled
+    unique = [x for x in matches if not _reply_was_recent(memory, bilingual('"' + x.get("en", "") + '"', x.get("zh", "")))]
+    if unique:
+        matches = unique
+    else:
+        # Every matching line is still in the recent-content window: do not recycle it.
+        alternate = [
+            ("I understand the point. Tell me what made you bring it up now.", "我明白你的意思。告诉我，为什么现在突然提起这件事？"),
+            ("That deserves a proper answer, not a recycled line. Go on.", "这值得一个认真回答，而不是重复旧话。继续说。"),
+            ("I’m following. There may be more behind that than you’ve said.", "我跟得上。你这句话背后可能还有没说出来的部分。"),
+            ("All right. Let’s stay with that for a moment.", "好吧。我们先围绕这件事聊一会儿。"),
+        ]
+        fresh = [x for x in alternate if not _reply_was_recent(memory, bilingual('"' + x[0] + '"', x[1]))]
+        en, zh = random.choice(fresh or alternate)
+        return _finish_reply(memory, f"{prefix}:content-alternate:{_reply_fingerprint(en + zh)}", en, zh)
+    chosen = random.choice(matches)
+    reply = bilingual('"' + chosen.get("en", "") + '"', chosen.get("zh", ""))
+    _remember_reply(memory, chosen.get("id", prefix), reply)
+    return reply
 
 
 def build_reply(message, memory):
-    """Use user copies, V2.2 presets, protected legacy presets, then varied contextual replies."""
-    msg = message.strip().lower()
+    """V2.2.1: semantic/context priority, relationship-aware variants and content-level deduplication."""
+    msg = str(message or "").strip().lower()
     stage = memory.get("relationship_stage", "熟人")
-    recent = set(memory.get("recent_reply_ids", [])[-24:])
+    memory["_current_message"] = msg
 
-    # One- or two-character input receives a stage-aware rotating reply, never a fixed mapping.
+    intent = _semantic_intent(msg, memory)
+    if intent:
+        reply = _select_semantic_reply(intent, memory)
+        memory.pop("_current_message", None)
+        return reply
+
     compact = re.sub(r"\s+", "", msg)
-    if len(compact) <= 2:
-        pool = SHORT_INPUT_REPLIES.get(stage, SHORT_INPUT_REPLIES["熟人"])
-        available_short = [(i, x) for i, x in enumerate(pool)
-                           if not _reply_on_cooldown(memory, f"short:{stage}:{i}", 120)]
-        if not available_short:
-            available_short = list(enumerate(pool))
-        idx, (en, zh) = random.choice(available_short)
-        _remember_reply(memory, f"short:{stage}:{idx}")
-        return bilingual(en, zh)
-
-    # User-created dialogue copies are independent from the protected built-in bank.
+    # User-created dialogue copies stay independent and are checked before protected libraries.
     custom_matches = []
     for item in memory.get("custom_dialogues", []):
         if not item.get("active", True):
             continue
-        stages = item.get("stages") or ["熟人", "信任", "亲密"]
-        if stage not in stages:
+        if stage not in (item.get("stages") or ["熟人", "信任", "亲密"]):
             continue
-        keywords = [k.strip().lower() for k in item.get("keywords", []) if k.strip()]
-        if keywords and any(k in msg for k in keywords):
+        if _candidate_score(item, msg):
             custom_matches.append(item)
-    custom_matches = [x for x in custom_matches
-                      if not _reply_on_cooldown(memory, x.get("id"), x.get("cooldown_seconds", 120))] or custom_matches
-    if custom_matches:
-        chosen = random.choice(custom_matches)
-        _remember_reply(memory, chosen.get("id", "custom"))
-        return bilingual('"' + chosen.get("en", "") + '"', chosen.get("zh", ""))
+    reply = _choose_library_reply(custom_matches, memory, "custom")
+    if reply:
+        memory.pop("_current_message", None)
+        return reply
 
-    # Additional protected V2.2 phrases are separate from the original read-only library.
     built_matches = []
     for item in V22_DIALOGUE_LIBRARY + ORIGINAL_DIALOGUE_LIBRARY:
         if item.get("stages") and stage not in item["stages"]:
             continue
-        if any(k.lower() in msg for k in item["keywords"]):
+        if _candidate_score(item, msg):
             built_matches.append(item)
-    built_matches = [x for x in built_matches
-                     if not _reply_on_cooldown(memory, x["id"], x.get("cooldown_seconds", 180))] or built_matches
-    if built_matches:
-        chosen = random.choice(built_matches)
-        _remember_reply(memory, chosen["id"])
-        return bilingual('"' + chosen["en"] + '"', chosen["zh"])
+    reply = _choose_library_reply(built_matches, memory, "builtin")
+    if reply:
+        memory.pop("_current_message", None)
+        return reply
 
-    # For generic inputs, rotate through the stage-aware short-response bank as a fallback.
-    fallback_pool = SHORT_INPUT_REPLIES.get(stage, SHORT_INPUT_REPLIES["熟人"])
-    available = [(i, x) for i, x in enumerate(fallback_pool)
-                 if not _reply_on_cooldown(memory, f"fallback:{stage}:{i}", 120)]
-    if available and len(msg) <= 8:
-        idx, (en, zh) = random.choice(available)
-        _remember_reply(memory, f"fallback:{stage}:{idx}")
-        return bilingual(en, zh)
+    # Short inputs are interpreted against the previous eight conversational messages first.
+    if len(compact) <= 2:
+        context = _context_text(memory)
+        if any(x in context for x in ("你愿意", "要不要", "想不想", "would you", "shall we")):
+            short_lines = [
+                ('"That sounds like a yes. I’ll take it."', "听起来像是答应了。我就当你同意。"),
+                ('"Good. I was hoping you’d say that."', "很好。我刚才就在等你这么回答。"),
+                ('"Then we have an understanding."', "那我们就说定了。"),
+            ]
+            available = [x for x in short_lines if not _reply_was_recent(memory, bilingual(x[0], x[1]))]
+            en, zh = random.choice(available or short_lines)
+            reply = bilingual(en, zh)
+            _remember_reply(memory, "context-short:" + _reply_fingerprint(reply), reply)
+            memory.pop("_current_message", None)
+            return reply
+        pool = SHORT_INPUT_REPLIES.get(stage, SHORT_INPUT_REPLIES["熟人"])
+        candidates = [(i, pair) for i, pair in enumerate(pool)
+                      if not _reply_was_recent(memory, bilingual(pair[0], pair[1]))
+                      and not _reply_on_cooldown(memory, f"short:{stage}:{i}", 120)]
+        if not candidates:
+            candidates = [(i, pair) for i, pair in enumerate(pool)
+                          if not _reply_was_recent(memory, bilingual(pair[0], pair[1]))]
+        if candidates:
+            idx, (en, zh) = random.choice(candidates)
+            reply = bilingual(en, zh)
+            _remember_reply(memory, f"short:{stage}:{idx}", reply)
+            memory.pop("_current_message", None)
+            return reply
+
+    # Generic fallback is deliberately last and cannot override a meaningful semantic match.
     reply = build_reply_base(message, memory)
-    signature = "legacy:" + hashlib.sha256(reply.encode("utf-8")).hexdigest()[:16]
-    _remember_reply(memory, signature)
+    if _reply_was_recent(memory, reply):
+        fallback = [
+            ('"Go on. I’m listening, and I promise not to interrupt unless necessary."', "继续说。我在听，除非确有必要，否则不会打断你。"),
+            ('"All right. Give me the part that matters most."', "好吧。先告诉我最重要的部分。"),
+            ('"You have my attention. What happened next?"', "你已经引起我的注意了。接下来发生了什么？"),
+            ('"I’m here. Take your time and tell me properly."', "我在。慢慢来，好好告诉我。"),
+        ]
+        options = [x for x in fallback if not _reply_was_recent(memory, bilingual(x[0], x[1]))]
+        en, zh = random.choice(options or fallback)
+        reply = bilingual(en, zh)
+    _remember_reply(memory, "fallback:" + _reply_fingerprint(reply), reply)
+    memory.pop("_current_message", None)
     return reply
 
 
 def build_proactive_topic(memory):
+    """Backward-compatible random topic entry point."""
+    return build_initiated_contact(memory, "random")
+
+
+def _active_task_report(memory):
+    mission = memory.get("mission_profile", {}) or {}
+    status = str(mission.get("status", "待命")).strip()
+    name = str(mission.get("name", "")).strip()
+    objective = str(mission.get("objective", "")).strip()
+    location = str(mission.get("location", "")).strip()
+    notes = str(mission.get("notes", "")).strip()
+    progress = str(mission.get("progress", "")).strip()
+    completed_items = [str(x).strip() for x in mission.get("completed_items", []) if str(x).strip()]
+    pending_items = [str(x).strip() for x in mission.get("pending_items", []) if str(x).strip()]
+    current_issues = str(mission.get("current_issues", "")).strip()
+    records = mission.get("records", []) if isinstance(mission.get("records", []), list) else []
+    active = status in ("准备中", "执行中") and name and name != "待命 / STANDBY"
+    if not active:
+        return bilingual(
+            '"No active assignment is recorded in your dossier. Have you got a new task for me, or shall I remain on standby?"',
+            "你的任务档案里目前没有正在执行的任务。你有新的安排要交给我吗？还是让我继续待命？"
+        )
+    lines_en = [f"The dossier lists {name} as {status}."]
+    lines_zh = [f"任务档案记录：{name}，当前状态为{status}。"]
+    if objective:
+        lines_en.append(f"Objective: {objective}.")
+        lines_zh.append(f"任务目标：{objective}。")
+    else:
+        lines_en.append("No objective has been entered in the dossier yet.")
+        lines_zh.append("任务档案尚未填写具体目标。")
+    if location and location != "未指定":
+        lines_en.append(f"Recorded location: {location}.")
+        lines_zh.append(f"记录地点：{location}。")
+    if progress:
+        lines_en.append(f"Recorded progress: {progress}.")
+        lines_zh.append(f"档案记录进度：{progress}。")
+    if completed_items:
+        lines_en.append("Recorded completed items: " + "; ".join(completed_items) + ".")
+        lines_zh.append("已完成事项：" + "；".join(completed_items) + "。")
+    if pending_items:
+        lines_en.append("Outstanding items: " + "; ".join(pending_items) + ".")
+        lines_zh.append("尚未完成事项：" + "；".join(pending_items) + "。")
+    if current_issues:
+        lines_en.append(f"Current issue: {current_issues}.")
+        lines_zh.append(f"当前遇到的问题：{current_issues}。")
+    if records:
+        latest = [str(x).strip() for x in records[-2:] if str(x).strip()]
+        if latest:
+            lines_en.append("Latest dossier notes: " + "; ".join(latest) + ".")
+            lines_zh.append("最近档案记录：" + "；".join(latest) + "。")
+    if notes:
+        lines_en.append(f"Additional note: {notes}.")
+        lines_zh.append(f"补充备注：{notes}。")
+    lines_en.append("That is all the file confirms. I won’t fill in the blanks with guesses.")
+    lines_zh.append("档案目前只确认这些内容。我不会用猜测填补空白。")
+    return bilingual('"' + " ".join(lines_en) + '"', " ".join(lines_zh))
+
+
+def build_initiated_contact(memory, contact_type="random"):
+    """Build a user-triggered opening based on type, recent context and relationship stage."""
     stage = memory.get("relationship_stage", "熟人")
-    topics = list(PROACTIVE_TOPICS.get(stage, PROACTIVE_TOPICS["熟人"]))
-    recent = set(memory.get("recent_reply_ids", [])[-4:])
-    custom = [x for x in memory.get("custom_dialogues", [])
-              if x.get("active", True) and x.get("category") == "主动发起话题"
-              and stage in (x.get("stages") or ["熟人", "信任", "亲密"])
-              and x.get("id") not in recent]
-    v22_proactive = [x for x in V22_DIALOGUE_LIBRARY
-                     if x.get("category") == "主动发起话题"
-                     and stage in x.get("stages", ["熟人", "信任", "亲密"])
-                     and x.get("id") not in recent]
-    proactive_pool = custom + v22_proactive
-    if proactive_pool and random.random() < 0.7:
-        chosen = random.choice(proactive_pool)
-        _remember_reply(memory, chosen.get("id", "custom-proactive"))
-        return bilingual('"' + chosen.get("en", "") + '"', chosen.get("zh", ""))
-    available = [x for x in topics if "proactive:" + str(abs(hash(x[0])) % 100000000) not in recent] or topics
-    en, zh = random.choice(available)
-    _remember_reply(memory, "proactive:" + str(abs(hash(en)) % 100000000))
-    return bilingual('"' + en + '"', zh)
+    context = _context_text(memory)
+    if contact_type == "task":
+        reply = _active_task_report(memory)
+        _remember_reply(memory, "initiated:task:" + _reply_fingerprint(reply), reply)
+        return reply
+
+    everyday = {
+        "熟人": [
+            ("I came across something worth complaining about. Thought you might appreciate the report.", "我碰到一件值得抱怨的事。觉得你可能会欣赏这份简报。"),
+            ("A quiet moment, a terrible coffee, and no urgent paperwork. How’s your day going?", "难得清静一会儿，还有一杯难喝的咖啡，也没有紧急文件要处理。你今天过得怎么样？"),
+            ("Something happened today. Nothing classified, unfortunately. You may still find it amusing.", "今天发生了点事。遗憾的是不涉及机密，不过你可能还是会觉得有趣。"),
+        ],
+        "信任": [
+            ("I had a little time between things and thought I’d check in. What has your day been like?", "忙碌间隙有点时间，我就想来问问你。你今天过得怎么样？"),
+            ("I noticed something today that reminded me of our last conversation. It made me smile, briefly.", "今天有件事让我想起我们上次的谈话。确实让我短暂地笑了一下。"),
+            ("No urgent report for once. Tell me what’s been happening on your side.", "难得没有紧急报告。说说你那边最近发生了什么。"),
+        ],
+        "亲密": [
+            ("Something happened today. You were the first person I thought of telling.", "今天发生了件事。我第一个想到想告诉的人就是你。"),
+            ("I kept a little time free. Figured you might want some company, even if it’s only here.", "我特意留了一点时间。想着你或许需要有人陪着，哪怕只是在线上。"),
+            ("I found a small thing you’d probably like. I’ll tell you about it when you’re settled.", "我发现了一件你大概会喜欢的小事。等你安顿下来我再告诉你。"),
+        ],
+    }
+    emotional = {
+        "熟人": [
+            ("You’ve been on my mind after our last conversation. Everything all right?", "上次聊完之后，我一直记着你说的事。你还好吗？"),
+            ("A question, if you don’t mind: how are you holding up lately?", "如果你不介意，我想问一句：你最近还撑得住吗？"),
+        ],
+        "信任": [
+            ("I wanted to check how you’re doing. Not the polite answer—the honest one.", "我想问问你最近怎么样。不是客套的回答，而是真实的感受。"),
+            ("You don’t have to make everything sound manageable with me. How are you, really?", "在我面前，你不必把所有事情都说得像能应付。你真实的状态怎么样？"),
+            ("I remembered what you told me. Has any of it become easier?", "我记得你之前告诉我的事。现在有没有变得容易一些？"),
+        ],
+        "亲密": [
+            ("I wanted to hear your voice—or read your words, at least. How are you feeling, Liebling?", "我想听听你的声音——至少读到你的消息也好。你现在感觉怎么样，Liebling？"),
+            ("You don’t have to carry the whole day alone. I’m here. Tell me what’s going on.", "你不必独自扛过一整天。我在这里。告诉我发生了什么。"),
+            ("I’ve been thinking about you. No clever excuse this time. Are you all right?", "我一直在想你。这次不找什么聪明借口了。你还好吗？"),
+        ],
+    }
+    if contact_type == "everyday":
+        pool = everyday.get(stage, everyday["熟人"])
+    elif contact_type == "emotional":
+        pool = emotional.get(stage, emotional["熟人"])
+        if any(x in context for x in ("难过", "伤心", "焦虑", "压力", "累", "疲惫", "upset", "anxious", "tired")):
+            pool = [("I haven’t forgotten what you said earlier. Has the weight of it eased at all?", "我没有忘记你之前说的事。那些压力有没有稍微减轻一点？")] + pool
+    else:
+        options = ["everyday", "emotional", "task"]
+        if stage == "亲密":
+            options += ["emotional", "everyday"]
+        chosen_type = random.choice(options)
+        if chosen_type == "task":
+            return build_initiated_contact(memory, "task")
+        pool = emotional.get(stage, emotional["熟人"]) if chosen_type == "emotional" else everyday.get(stage, everyday["熟人"])
+        # Preserve the existing curated proactive bank as an additional random source.
+        legacy = list(PROACTIVE_TOPICS.get(stage, PROACTIVE_TOPICS["熟人"]))
+        for item in memory.get("custom_dialogues", []):
+            if item.get("active", True) and item.get("category") == "主动发起话题" and stage in (item.get("stages") or ["熟人", "信任", "亲密"]):
+                legacy.append((item.get("en", ""), item.get("zh", "")))
+        for item in V22_DIALOGUE_LIBRARY:
+            if item.get("category") == "主动发起话题" and stage in item.get("stages", ["熟人", "信任", "亲密"]):
+                legacy.append((item.get("en", ""), item.get("zh", "")))
+        if legacy and random.random() < 0.25:
+            pool = legacy
+
+    available = [(i, pair) for i, pair in enumerate(pool)
+                 if not _reply_was_recent(memory, bilingual('"' + pair[0] + '"', pair[1]))]
+    if not available:
+        pool = pool + [
+            ("I had a moment and decided to spend it talking to you. What’s happening?", "刚好有点空闲，我决定把这段时间用来和你说说话。你那边怎么样？"),
+            ("No particular reason for checking in. I simply wanted to.", "没有什么特别的理由。我只是想来找你说说话。"),
+        ]
+        available = [(i, pair) for i, pair in enumerate(pool)
+                     if not _reply_was_recent(memory, bilingual('"' + pair[0] + '"', pair[1]))]
+    idx, (en, zh) = random.choice(available or list(enumerate(pool)))
+    return _finish_reply(memory, f"initiated:{contact_type}:{stage}:{idx}", en, zh)
 
 def render_message(role, content):
     safe = html.escape(content).replace("\n", "<br>")
@@ -881,7 +1222,7 @@ def _auth_client():
     return create_client(url, key)
 
 def _render_login():
-    st.markdown('<div class="hero"><div class="terminal-kicker">CHIMERA // PRIVATE ACCESS</div><h1>KRUEGER V2.2</h1><div class="hero-sub">AUTHENTICATED PERSONNEL ONLY</div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="hero"><div class="terminal-kicker">CHIMERA // PRIVATE ACCESS</div><h1>KRUEGER V2.2.1</h1><div class="hero-sub">AUTHENTICATED PERSONNEL ONLY</div></div>', unsafe_allow_html=True)
     st.info("V2.2 使用独立账号保存私人聊天、关系数值与档案。账号由管理员通过 Supabase 邀请创建；此页面不开放公开注册。")
     client = _auth_client()
     if client is None:
@@ -949,12 +1290,16 @@ def mission_dialog():
         location = st.text_input("地点", data.get("location", ""))
         statuses = ["待命", "准备中", "执行中", "已完成", "中止"]
         status = st.selectbox("状态", statuses, index=statuses.index(data.get("status", "待命")) if data.get("status", "待命") in statuses else 0)
-        objective = st.text_area("目标", data.get("objective", ""), height=90)
-        notes = st.text_area("备注", data.get("notes", ""), height=90)
-        records = st.text_area("任务记录（每行一条）", "\n".join(data.get("records", [])), height=120)
+        objective = st.text_area("任务目标", data.get("objective", ""), height=80)
+        progress = st.text_input("任务进度（填写档案中已确认的进度）", data.get("progress", ""), placeholder="例如：已完成前期准备 / 进度约 40%")
+        completed_items = st.text_area("已完成事项（每行一条）", "\n".join(data.get("completed_items", [])), height=75)
+        pending_items = st.text_area("未完成事项（每行一条）", "\n".join(data.get("pending_items", [])), height=75)
+        current_issues = st.text_area("当前遇到的问题", data.get("current_issues", ""), height=75)
+        notes = st.text_area("备注", data.get("notes", ""), height=75)
+        records = st.text_area("任务记录（每行一条）", "\n".join(data.get("records", [])), height=100)
         a,b=st.columns(2); save=a.form_submit_button("保存修改",use_container_width=True); cancel=b.form_submit_button("取消",use_container_width=True)
     if save:
-        memory["mission_profile"]={"name":name.strip(),"location":location.strip(),"status":status,"objective":objective.strip(),"notes":notes.strip(),"records":[x.strip() for x in records.splitlines() if x.strip()]}; save_memory(memory); st.rerun()
+        memory["mission_profile"]={"name":name.strip(),"location":location.strip(),"status":status,"objective":objective.strip(),"progress":progress.strip(),"completed_items":[x.strip() for x in completed_items.splitlines() if x.strip()],"pending_items":[x.strip() for x in pending_items.splitlines() if x.strip()],"current_issues":current_issues.strip(),"notes":notes.strip(),"records":[x.strip() for x in records.splitlines() if x.strip()]}; save_memory(memory); st.rerun()
 
 @st.dialog("关系管理 / RELATIONSHIP CONTROL", width="large")
 def relationship_dialog():
@@ -1105,6 +1450,45 @@ def dialogue_dialog():
                 save_memory(memory)
                 st.rerun()
 
+@st.dialog("KRUEGER · INITIATED CONTACT", width="large")
+def initiated_contact_dialog():
+    st.caption("选择 Krueger 主动联系你的内容类型。所有内容均由当前关系阶段、最近聊天和已有档案决定。")
+    choices = [
+        ("task", "任务汇报", "读取当前任务档案；没有执行中任务时询问新安排。"),
+        ("everyday", "日常小事", "分享日常琐事、生活片段或随口想到的话题。"),
+        ("emotional", "情感沟通", "主动关心近况，并结合近期谈话表达关注。"),
+        ("random", "随机主动话题", "根据关系阶段和近期聊天随机开启新话题。"),
+    ]
+    for key, label, description in choices:
+        st.markdown(f"**{label}**")
+        st.caption(description)
+        if st.button("以「" + label + "」联系我", key="initiated_" + key, use_container_width=True):
+            message = build_initiated_contact(memory, key)
+            add_history(memory, "assistant", message)
+            save_memory(memory)
+            st.session_state.chat = memory["history"]
+            st.rerun()
+
+
+@st.dialog("我的心情 / MY MOOD", width="small")
+def mood_dialog():
+    st.markdown('<div style="color:#e58bb7;font-weight:700;letter-spacing:1px">♡ PERSONAL MOOD STATUS</div>', unsafe_allow_html=True)
+    moods = ["平静", "开心", "疲惫", "难过", "焦虑", "生气", "想被陪伴", "不想说话", "自定义"]
+    current = memory.get("user_mood", "")
+    default = current if current in moods else ("自定义" if current else "平静")
+    selected = st.selectbox("此刻的心情", moods, index=moods.index(default))
+    custom = st.text_input("自定义心情", value=current if current and current not in moods else "", placeholder="写下你现在的感受…")
+    a, b = st.columns(2)
+    if a.button("保存心情", use_container_width=True):
+        memory["user_mood"] = (custom.strip() if selected == "自定义" else selected)
+        save_memory(memory)
+        st.rerun()
+    if b.button("清除状态", use_container_width=True):
+        memory["user_mood"] = ""
+        save_memory(memory)
+        st.rerun()
+
+
 # V2.2 authentication gate. No shared local JSON fallback is permitted.
 if not st.session_state.get("v21_user_id") or not st.session_state.get("v21_client"):
     _render_login()
@@ -1146,7 +1530,7 @@ with st.sidebar:
                 st.session_state.pop(key, None)
         st.rerun()
     st.title("🕶️ KRUEGER")
-    st.caption("SABASTIAN JOSEF KRUEGER · V2.2 PRIVATE BUILD")
+    st.caption("SABASTIAN JOSEF KRUEGER · V2.2.1 PRIVATE BUILD")
     st.markdown("---")
     st.markdown("**DOSSIER ACCESS / 档案入口**")
     if st.button("任务档案 / MISSION",use_container_width=True): mission_dialog()
@@ -1179,7 +1563,7 @@ with st.sidebar:
     if st.button("清除全部记忆",use_container_width=True):
         st.session_state.chat=[]; st.session_state.memory=copy.deepcopy(DEFAULT_MEMORY); save_memory(st.session_state.memory); st.rerun()
 
-st.markdown('<div class="hero"><div class="terminal-kicker">CHIMERA PRIVATE MILITARY COMPANY &nbsp; // &nbsp; PERSONNEL FILE</div><h1>SABASTIAN JOSEF KRUEGER</h1><div class="hero-sub">AUSTRIAN · AGE 39 · CALLSIGN: KRUEGER · V2.2</div><div style="margin-top:14px"><span class="status-pill">● SYSTEM READY</span> &nbsp; <span class="status-pill">● ENCRYPTED SESSION</span> &nbsp; <span class="status-pill">● OFFLINE MODE</span></div></div>', unsafe_allow_html=True)
+st.markdown('<div class="hero"><div class="terminal-kicker">CHIMERA PRIVATE MILITARY COMPANY &nbsp; // &nbsp; PERSONNEL FILE</div><h1>SABASTIAN JOSEF KRUEGER</h1><div class="hero-sub">AUSTRIAN · AGE 39 · CALLSIGN: KRUEGER · V2.2.1</div><div style="margin-top:14px"><span class="status-pill">● SYSTEM READY</span> &nbsp; <span class="status-pill">● ENCRYPTED SESSION</span> &nbsp; <span class="status-pill">● OFFLINE MODE</span></div></div>', unsafe_allow_html=True)
 
 chat_col, info_col = st.columns([2.25, 1], gap="large")
 with chat_col:
@@ -1190,12 +1574,16 @@ with chat_col:
         render_message("assistant", bilingual('"You’re back. I was beginning to think you’d found someone less irritating to talk to. Sit down, Liebling. What’s new?"', "你回来了。我还以为你找到一个没那么烦人的聊天对象了。坐吧，亲爱的。最近有什么新鲜事？"))
     for item in st.session_state.chat:
         render_message(item["role"], item["content"])
-    if st.button("主动找我 / START A CONVERSATION", use_container_width=True):
-        topic = build_proactive_topic(memory)
-        add_history(memory, "assistant", topic)
-        save_memory(memory)
-        st.session_state.chat = memory["history"]
-        st.rerun()
+    mood = str(memory.get("user_mood", "")).strip()
+    mood_label = f'<span style="display:inline-block;background:#3b2030;color:#f2a9cb;border:1px solid #a85d83;border-radius:14px;padding:3px 10px;font-size:12px">♡ 我的心情：{html.escape(mood)}</span>' if mood else '<span style="display:inline-block;background:#2b1c27;color:#d99abc;border:1px solid #70435f;border-radius:14px;padding:3px 10px;font-size:12px">♡ 心情状态未设置</span>'
+    st.markdown(mood_label, unsafe_allow_html=True)
+    mood_col, contact_col = st.columns([1, 2])
+    with mood_col:
+        if st.button("♡ 我的心情", use_container_width=True):
+            mood_dialog()
+    with contact_col:
+        if st.button("主动找我 / START A CONVERSATION", use_container_width=True):
+            initiated_contact_dialog()
     user_input = st.chat_input("输入消息 / TRANSMIT MESSAGE...")
     if user_input:
         add_history(memory, "user", user_input)
@@ -1229,4 +1617,4 @@ with info_col:
     if st.button("管理话术副本 ↗", use_container_width=True): dialogue_dialog()
 
 st.markdown("---")
-st.markdown('<div class="small-note">KRUEGER // TACTICAL TERMINAL V2.2 PRIVATE BUILD &nbsp; · &nbsp; SUPABASE AUTH + ROW LEVEL SECURITY &nbsp; · &nbsp; 每位用户的数据独立保存。</div>', unsafe_allow_html=True)
+st.markdown('<div class="small-note">KRUEGER // TACTICAL TERMINAL V2.2.1 PRIVATE BUILD &nbsp; · &nbsp; SUPABASE AUTH + ROW LEVEL SECURITY &nbsp; · &nbsp; 每位用户的数据独立保存。</div>', unsafe_allow_html=True)
