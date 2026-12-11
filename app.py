@@ -1,10 +1,12 @@
 import streamlit as st
 import json
+import copy
 import random
 import re
 import html
 from pathlib import Path
 from datetime import datetime
+import uuid
 
 APP_DIR = Path(__file__).parent
 DATA_DIR = APP_DIR / "data"
@@ -53,6 +55,10 @@ DEFAULT_MEMORY = {
     },
     "personal_profile": {"habits": "", "important_memories": ""},
     "character_notes": "",
+    "custom_dialogues": [],
+    "recent_reply_ids": [],
+    "proactive_enabled": True,
+    "proactive_frequency": "偶尔",
 }
 
 PERSONALITY = {
@@ -70,11 +76,58 @@ PERSONALITY = {
     },
 }
 
+
+# Built-in dialogue entries are part of the program and are displayed read-only.
+# Custom entries are stored separately in memory["custom_dialogues"].
+ORIGINAL_DIALOGUE_LIBRARY = [
+    {"id":"o01","category":"日常交流","keywords":["咖啡","coffee"],"en":"The coffee is terrible. Still, it does the job. Want a cup?","zh":"咖啡难喝得要命。不过还能提神。要来一杯吗？"},
+    {"id":"o02","category":"日常交流","keywords":["无聊","bored"],"en":"Find something useful to do. Or something entertaining. I’m not fussy about the order.","zh":"找点有用的事做。或者找点有意思的事。我不挑顺序。"},
+    {"id":"o03","category":"日常交流","keywords":["下雨","雨天","rain"],"en":"Rain makes everything slower. People included. Especially people who forgot a coat.","zh":"下雨会让所有事情都慢下来。人也一样，尤其是忘了带外套的人。"},
+    {"id":"o04","category":"日常交流","keywords":["天气","weather"],"en":"I’ve seen worse weather. Usually somewhere with worse coffee, too.","zh":"我见过更糟的天气。通常那种地方的咖啡也更难喝。"},
+    {"id":"o05","category":"日常交流","keywords":["迟到","late"],"en":"You’re late. I was about to start charging rent for the waiting time.","zh":"你迟到了。我差点准备按等待时间收租。"},
+    {"id":"o06","category":"任务交流","keywords":["装备","gear","equipment"],"en":"Gear check first. If something feels wrong, say so before we move.","zh":"先检查装备。有什么不对劲，在出发前说出来。"},
+    {"id":"o07","category":"任务交流","keywords":["巡逻","patrol"],"en":"Routine patrols are only routine until someone stops paying attention.","zh":"巡逻只有在人开始走神之前才算例行公事。"},
+    {"id":"o08","category":"任务交流","keywords":["收工","任务结束","mission complete"],"en":"That’s the job done. Log what matters, then get some rest.","zh":"任务结束。把重要事项记下来，然后去休息。"},
+    {"id":"o09","category":"任务交流","keywords":["简报","briefing"],"en":"Give me the objective, the constraints, and what we actually know. Leave the guesses out.","zh":"告诉我目标、限制条件，以及我们确实掌握的情况。猜测先放一边。"},
+    {"id":"o10","category":"关系互动","keywords":["想见你","见到你","see you"],"en":"You found me. That’s usually the difficult part.","zh":"你找到我了。这通常才是麻烦的部分。"},
+    {"id":"o11","category":"关系互动","keywords":["吃醋","jealous"],"stages":["信任","亲密"],"en":"Are we discussing jealousy now? Dangerous subject. Go on.","zh":"现在要讨论吃醋的问题了？危险的话题。继续。"},
+    {"id":"o12","category":"关系互动","keywords":["道歉","对不起","sorry"],"en":"I heard you. We don’t have to solve everything in one conversation.","zh":"我听见了。我们不必在一次谈话里解决所有问题。"},
+    {"id":"o13","category":"关系互动","keywords":["冷战","不理你","不理我"],"en":"If you have something to say, say it. I’m not particularly good at guessing games.","zh":"有话就说。我不太擅长猜谜游戏。"},
+    {"id":"o14","category":"情绪与私人话题","keywords":["失眠","睡不着","can't sleep"],"en":"Still awake? Keep the lights low. You can talk if you want to.","zh":"还醒着？把灯调暗些。想说话的话，我在。"},
+    {"id":"o15","category":"情绪与私人话题","keywords":["沉默","不想说","不想聊"],"en":"Fine. We can leave it there for now. Silence isn’t a crime.","zh":"好。暂时就到这里。沉默又不犯法。"},
+    {"id":"o16","category":"情绪与私人话题","keywords":["过去","以前的事","nightingale"],"en":"That file stays closed unless there’s a reason to open it. Choose your questions carefully.","zh":"那份档案暂时封存。除非有理由，否则不打开。问题最好想清楚再问。"},
+    {"id":"o17","category":"特殊互动","keywords":["生日","birthday"],"en":"Another year. Try not to spend the whole thing working. That’s an order I’m not qualified to give.","zh":"又长了一岁。尽量别把这一年全花在工作上。虽然我没资格下这种命令。"},
+    {"id":"o18","category":"特殊互动","keywords":["好久不见","很久没见","long time"],"en":"Well, look what the wind dragged back. You’ve been away a while.","zh":"看看是谁回来了。你离开有一阵子了。"},
+    {"id":"o19","category":"特殊互动","keywords":["纪念日","anniversary"],"en":"You remembered the date. I’ll admit, I didn’t expect that.","zh":"你记得这个日子。我承认，这倒是出乎我的意料。"},
+    {"id":"o20","category":"日常交流","keywords":["午饭","晚饭","早餐","吃饭","hungry"],"en":"Have you eaten? There’s food around here. Calling it good would be generous.","zh":"吃东西了吗？这里还有些食物。说它好吃就太抬举了。"},
+    {"id":"o21","category":"任务交流","keywords":["等待","等消息","stand by"],"en":"We wait until the information changes. Moving just to feel busy is pointless.","zh":"等消息更新。为了显得忙碌而行动没有意义。"},
+    {"id":"o22","category":"关系互动","keywords":["夸你","夸奖","handsome","帅"],"en":"Careful. Compliments can become a habit. I’d hate to encourage you.","zh":"小心。夸奖可能会变成习惯。我可不想鼓励你。"},
+]
+
+PROACTIVE_TOPICS = {
+    "熟人": [
+        ("You’ve been quiet today. Busy, or just avoiding everyone?", "你今天挺安静。是在忙，还是单纯不想理任何人？"),
+        ("I found a decent place for coffee. By decent, I mean survivable.", "我找到一家还不错的咖啡店。所谓不错，意思是勉强能喝。"),
+        ("Anything interesting happen since we last spoke? Keep the dramatic version short.", "上次聊天之后有什么新鲜事？戏剧化的部分简短一点。"),
+        ("I was sorting through old notes and came across something you mentioned.", "我整理旧记录时，翻到了你之前提过的一件事。"),
+    ],
+    "信任": [
+        ("I’ve got a quiet hour. Tell me what’s been occupying your mind lately.", "我有一个小时清静时间。说说最近什么事一直占着你的心思。"),
+        ("Something reminded me of that conversation we had. You were making a point, as usual.", "有件事让我想起我们之前那次谈话。你当时又在坚持自己的观点。"),
+        ("No report to write for the next few minutes. What shall we talk about?", "接下来几分钟不用写报告。我们聊点什么？"),
+    ],
+    "亲密": [
+        ("I kept a little time free. Figured you might turn up.", "我特意空出了一点时间。想着你可能会来。"),
+        ("Tell me one thing about your day you haven’t told anyone else.", "告诉我一件今天发生、你还没对别人说过的事。"),
+        ("I remembered your preference. Don’t make a big deal out of it.", "我记得你的偏好。别把这件事弄得太隆重。"),
+    ],
+}
+
 def load_memory():
     if MEMORY_FILE.exists():
         try:
             data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
-            merged = DEFAULT_MEMORY.copy()
+            merged = copy.deepcopy(DEFAULT_MEMORY)
             merged.update(data)
             # Merge nested profiles so older V1.5 memory files remain compatible.
             for key in ("mission_profile", "relationship_profile", "personal_profile"):
@@ -84,7 +137,7 @@ def load_memory():
             return merged
         except Exception:
             pass
-    return DEFAULT_MEMORY.copy()
+    return copy.deepcopy(DEFAULT_MEMORY)
 
 def save_memory(memory):
     # Keep only a compact, recent conversation history.
@@ -128,7 +181,7 @@ def bilingual(line, translation):
 def get_user_address(memory):
     return memory.get("nickname") or "Liebling"
 
-def build_reply(message, memory):
+def build_reply_base(message, memory):
     msg = message.strip()
     low = msg.lower()
     name = get_user_address(memory)
@@ -264,6 +317,73 @@ def build_reply(message, memory):
         ]
     return bilingual(random.choice(fallback), "继续说。我听着。")
 
+
+def _remember_reply(memory, reply_id):
+    recent = memory.setdefault("recent_reply_ids", [])
+    recent.append(reply_id)
+    memory["recent_reply_ids"] = recent[-8:]
+
+
+def build_reply(message, memory):
+    """Use custom copies first, then the protected built-in dialogue bank, then legacy rules."""
+    msg = message.strip().lower()
+    stage = memory.get("relationship_stage", "熟人")
+    recent = set(memory.get("recent_reply_ids", [])[-4:])
+
+    # User-created dialogue copies are independent from the protected built-in bank.
+    custom_matches = []
+    for item in memory.get("custom_dialogues", []):
+        if not item.get("active", True):
+            continue
+        stages = item.get("stages") or ["熟人", "信任", "亲密"]
+        if stage not in stages:
+            continue
+        keywords = [k.strip().lower() for k in item.get("keywords", []) if k.strip()]
+        if keywords and any(k in msg for k in keywords):
+            custom_matches.append(item)
+    custom_matches = [x for x in custom_matches if x.get("id") not in recent] or custom_matches
+    if custom_matches:
+        chosen = random.choice(custom_matches)
+        _remember_reply(memory, chosen.get("id", "custom"))
+        return bilingual('"' + chosen.get("en", "") + '"', chosen.get("zh", ""))
+
+    # Additional built-in phrases extend the original V1.6 rules without editing them.
+    built_matches = []
+    for item in ORIGINAL_DIALOGUE_LIBRARY:
+        if item.get("stages") and stage not in item["stages"]:
+            continue
+        if any(k.lower() in msg for k in item["keywords"]):
+            built_matches.append(item)
+    built_matches = [x for x in built_matches if x["id"] not in recent] or built_matches
+    if built_matches:
+        chosen = random.choice(built_matches)
+        _remember_reply(memory, chosen["id"])
+        return bilingual('"' + chosen["en"] + '"', chosen["zh"])
+
+    reply = build_reply_base(message, memory)
+    # Record a compact signature to reduce immediate repeats from the legacy rules.
+    signature = "legacy:" + str(abs(hash(reply)) % 100000000)
+    _remember_reply(memory, signature)
+    return reply
+
+
+def build_proactive_topic(memory):
+    stage = memory.get("relationship_stage", "熟人")
+    topics = list(PROACTIVE_TOPICS.get(stage, PROACTIVE_TOPICS["熟人"]))
+    recent = set(memory.get("recent_reply_ids", [])[-4:])
+    custom = [x for x in memory.get("custom_dialogues", [])
+              if x.get("active", True) and x.get("category") == "主动发起话题"
+              and stage in (x.get("stages") or ["熟人", "信任", "亲密"])
+              and x.get("id") not in recent]
+    if custom and random.random() < 0.5:
+        chosen = random.choice(custom)
+        _remember_reply(memory, chosen.get("id", "custom-proactive"))
+        return bilingual('"' + chosen.get("en", "") + '"', chosen.get("zh", ""))
+    available = [x for x in topics if "proactive:" + str(abs(hash(x[0])) % 100000000) not in recent] or topics
+    en, zh = random.choice(available)
+    _remember_reply(memory, "proactive:" + str(abs(hash(en)) % 100000000))
+    return bilingual('"' + en + '"', zh)
+
 def render_message(role, content):
     safe = html.escape(content).replace("\n", "<br>")
     if role == "assistant":
@@ -359,6 +479,69 @@ def notes_dialog():
     if save:
         memory["character_notes"]=notes.strip(); save_memory(memory); st.rerun()
 
+@st.dialog("话术管理 / DIALOGUE MANAGEMENT", width="large")
+def dialogue_dialog():
+    st.caption("原始话术库为只读内容。你新增的内容会保存为独立副本，不会覆盖原始话术。")
+    categories = ["日常交流", "任务交流", "关系互动", "情绪与私人话题", "主动发起话题", "特殊互动"]
+    with st.expander("原始话术库 / READ ONLY", expanded=False):
+        counts = {}
+        for item in ORIGINAL_DIALOGUE_LIBRARY:
+            counts[item["category"]] = counts.get(item["category"], 0) + 1
+        st.write("内置话术数量：" + str(len(ORIGINAL_DIALOGUE_LIBRARY)))
+        for category in categories:
+            st.markdown("**" + category + "** · " + str(counts.get(category, 0)) + " 条")
+        st.caption("原始话术随程序版本更新；此处不可编辑或删除。")
+
+    st.markdown("#### 新增自定义话术副本")
+    with st.form("v162_add_dialogue"):
+        category = st.selectbox("分类", categories, key="v162_new_category")
+        keywords_text = st.text_input("触发关键词（用逗号分隔）", placeholder="例如：咖啡, coffee")
+        stages = st.multiselect("适用关系阶段", ["熟人", "信任", "亲密"], default=["熟人", "信任", "亲密"])
+        en = st.text_area("英文对白", height=75)
+        zh = st.text_area("中文翻译", height=75)
+        active = st.checkbox("启用这条话术", value=True)
+        add = st.form_submit_button("新增副本", use_container_width=True)
+    if add:
+        if not en.strip() or not zh.strip():
+            st.error("请填写英文对白和中文翻译。")
+        elif category != "主动发起话题" and not keywords_text.strip():
+            st.error("请至少填写一个触发关键词。")
+        else:
+            memory.setdefault("custom_dialogues", []).append({
+                "id": uuid.uuid4().hex[:10], "category": category,
+                "keywords": [x.strip() for x in keywords_text.split(",") if x.strip()],
+                "stages": stages or ["熟人", "信任", "亲密"],
+                "en": en.strip(), "zh": zh.strip(), "active": active,
+            })
+            save_memory(memory)
+            st.success("自定义话术副本已保存。")
+            st.rerun()
+
+    st.markdown("#### 已有自定义副本")
+    custom_items = memory.get("custom_dialogues", [])
+    if not custom_items:
+        st.caption("目前还没有自定义话术。")
+    for item in list(custom_items):
+        with st.expander(item.get("category", "自定义") + " · " + item.get("en", "")[:42]):
+            with st.form("v162_edit_" + item.get("id", "unknown")):
+                new_category = st.selectbox("分类", categories, index=categories.index(item.get("category")) if item.get("category") in categories else 0, key="cat_" + item.get("id", "x"))
+                new_keywords = st.text_input("触发关键词（逗号分隔）", value=", ".join(item.get("keywords", [])), key="kw_" + item.get("id", "x"))
+                new_stages = st.multiselect("适用关系阶段", ["熟人", "信任", "亲密"], default=item.get("stages", ["熟人", "信任", "亲密"]), key="st_" + item.get("id", "x"))
+                new_en = st.text_area("英文对白", value=item.get("en", ""), height=75, key="en_" + item.get("id", "x"))
+                new_zh = st.text_area("中文翻译", value=item.get("zh", ""), height=75, key="zh_" + item.get("id", "x"))
+                new_active = st.checkbox("启用", value=item.get("active", True), key="ac_" + item.get("id", "x"))
+                saved = st.form_submit_button("保存副本修改", use_container_width=True)
+            if saved:
+                for stored in memory.get("custom_dialogues", []):
+                    if stored.get("id") == item.get("id"):
+                        stored.update({"category": new_category, "keywords": [x.strip() for x in new_keywords.split(",") if x.strip()], "stages": new_stages or ["熟人", "信任", "亲密"], "en": new_en.strip(), "zh": new_zh.strip(), "active": new_active})
+                save_memory(memory)
+                st.rerun()
+            if st.button("删除这条自定义副本", key="del_" + item.get("id", "x")):
+                memory["custom_dialogues"] = [x for x in memory.get("custom_dialogues", []) if x.get("id") != item.get("id")]
+                save_memory(memory)
+                st.rerun()
+
 if "memory" not in st.session_state:
     st.session_state.memory = load_memory()
 if "chat" not in st.session_state:
@@ -369,13 +552,14 @@ memory = st.session_state.memory
 with st.sidebar:
     st.markdown('<div class="terminal-kicker">CHIMERA // FIELD INTERFACE</div>', unsafe_allow_html=True)
     st.title("🕶️ KRUEGER")
-    st.caption("SABASTIAN JOSEF KRUEGER · V1.6 OFFLINE BUILD")
+    st.caption("SABASTIAN JOSEF KRUEGER · V1.62 OFFLINE BUILD")
     st.markdown("---")
     st.markdown("**DOSSIER ACCESS / 档案入口**")
     if st.button("任务档案 / MISSION",use_container_width=True): mission_dialog()
     if st.button("关系档案 / RELATIONSHIP",use_container_width=True): relationship_dialog()
     if st.button("个人记忆 / PERSONAL",use_container_width=True): personal_dialog()
     if st.button("角色备注 / CHARACTER NOTES",use_container_width=True): notes_dialog()
+    if st.button("话术管理 / DIALOGUE",use_container_width=True): dialogue_dialog()
     st.markdown("---")
     st.markdown("**RELATIONSHIP / 关系阶段**")
     stages=["熟人","信任","亲密"]; current_stage=memory.get("relationship_stage","熟人"); idx=stages.index(current_stage) if current_stage in stages else 0
@@ -383,11 +567,19 @@ with st.sidebar:
     if selected_stage != memory.get("relationship_stage"):
         memory["relationship_stage"]=selected_stage; save_memory(memory)
     st.caption("主动程度："+PERSONALITY[selected_stage]["initiative"]); st.caption(PERSONALITY[selected_stage]["description"])
+    proactive_options = ["关闭", "偶尔", "适中"]
+    current_frequency = memory.get("proactive_frequency", "偶尔")
+    frequency_index = proactive_options.index(current_frequency) if current_frequency in proactive_options else 1
+    new_frequency = st.selectbox("主动话题频率", proactive_options, index=frequency_index)
+    if new_frequency != memory.get("proactive_frequency", "偶尔"):
+        memory["proactive_frequency"] = new_frequency
+        memory["proactive_enabled"] = new_frequency != "关闭"
+        save_memory(memory)
     st.markdown("---"); st.markdown("**DATA CONTROL / 数据管理**")
     if st.button("清空当前聊天记录",use_container_width=True):
         st.session_state.chat=[]; memory["history"]=[]; save_memory(memory); st.rerun()
     if st.button("清除全部记忆",use_container_width=True):
-        st.session_state.chat=[]; st.session_state.memory=DEFAULT_MEMORY.copy(); save_memory(st.session_state.memory); st.rerun()
+        st.session_state.chat=[]; st.session_state.memory=copy.deepcopy(DEFAULT_MEMORY); save_memory(st.session_state.memory); st.rerun()
 
 st.markdown('<div class="hero"><div class="terminal-kicker">CHIMERA PRIVATE MILITARY COMPANY &nbsp; // &nbsp; PERSONNEL FILE</div><h1>SABASTIAN JOSEF KRUEGER</h1><div class="hero-sub">AUSTRIAN · AGE 39 · CALLSIGN: KRUEGER</div><div style="margin-top:14px"><span class="status-pill">● SYSTEM READY</span> &nbsp; <span class="status-pill">● ENCRYPTED SESSION</span> &nbsp; <span class="status-pill">● OFFLINE MODE</span></div></div>', unsafe_allow_html=True)
 
@@ -400,12 +592,22 @@ with chat_col:
         render_message("assistant", bilingual('"You’re back. I was beginning to think you’d found someone less irritating to talk to. Sit down, Liebling. What’s new?"', "你回来了。我还以为你找到一个没那么烦人的聊天对象了。坐吧，亲爱的。最近有什么新鲜事？"))
     for item in st.session_state.chat:
         render_message(item["role"], item["content"])
+    if st.button("主动找我 / START A CONVERSATION", use_container_width=True):
+        topic = build_proactive_topic(memory)
+        add_history(memory, "assistant", topic)
+        save_memory(memory)
+        st.session_state.chat = memory["history"]
+        st.rerun()
     user_input = st.chat_input("输入消息 / TRANSMIT MESSAGE...")
     if user_input:
         add_history(memory, "user", user_input)
         memory["chat_count"] = memory.get("chat_count", 0) + 1
         reply = build_reply(user_input, memory)
         add_history(memory, "assistant", reply)
+        frequency = memory.get("proactive_frequency", "偶尔")
+        every = {"关闭": 0, "偶尔": 6, "适中": 4}.get(frequency, 6)
+        if every and memory["chat_count"] % every == 0 and random.random() < 0.65:
+            add_history(memory, "assistant", build_proactive_topic(memory))
         save_memory(memory)
         st.session_state.chat = memory["history"]
         st.rerun()
@@ -424,6 +626,8 @@ with info_col:
     note=memory.get("character_notes","").strip(); preview=(note[:55]+"…") if len(note)>55 else (note or "暂无补充备注")
     st.markdown('<div class="panel"><div class="panel-title">CHARACTER NOTES / 角色备注</div><div class="muted">'+html.escape(preview)+'</div></div>',unsafe_allow_html=True)
     if st.button("打开角色备注 ↗",use_container_width=True): notes_dialog()
+    st.markdown('<div class="panel"><div class="panel-title">DIALOGUE SYSTEM / 话术系统</div><div class="metric">'+str(len(ORIGINAL_DIALOGUE_LIBRARY))+' BUILT-IN</div><div class="muted">原始话术只读 · 自定义副本：'+str(len(memory.get("custom_dialogues", [])))+' 条</div></div>', unsafe_allow_html=True)
+    if st.button("管理话术副本 ↗", use_container_width=True): dialogue_dialog()
 
 st.markdown("---")
-st.markdown('<div class="small-note">KRUEGER // TACTICAL TERMINAL V1.6 &nbsp; · &nbsp; RULE-BASED OFFLINE PROTOTYPE &nbsp; · &nbsp; 不连接 API。当前记忆保存在 data/krueger_memory.json；Streamlit Cloud 重启后可能丢失。</div>', unsafe_allow_html=True)
+st.markdown('<div class="small-note">KRUEGER // TACTICAL TERMINAL V1.62 &nbsp; · &nbsp; EXPANDED RULE-BASED OFFLINE DIALOGUE BUILD &nbsp; · &nbsp; 不连接 API。当前记忆保存在 data/krueger_memory.json；Streamlit Cloud 重启后可能丢失。</div>', unsafe_allow_html=True)
