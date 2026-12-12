@@ -833,6 +833,7 @@ def _build_reply_v22(message, memory):
 def _v23_question_intent(message):
     s = re.sub(r"\s+", "", str(message)).lower()
     checks = [
+        (r"^我(很|真的|特别|有点)?(担心|关心|在乎)你(啊|呀|呢)?[！!。？?]*$", "user_cares_krueger"),
         (r"^你知道我想你(吗|么)?[？?！!。]?$", "know_miss"),
         (r"^(难道)?你(是不是|是否)?不(想我)(吗|么|没有)?[？?！!。]?$", "miss_reassure"),
         (r"^你怎么(会)?不(想我)(呢|吗|么)?[？?！!。]?$", "miss_reassure"),
@@ -851,6 +852,12 @@ def _v23_question_intent(message):
     return None
 
 def _v23_intent_reply(intent, stage):
+    if intent == "user_cares_krueger":
+        if stage == "亲密":
+            return bilingual('"I know, and I won’t pretend it doesn’t mean a great deal to me."', "我知道，而且我不会假装这对我无关紧要。")
+        if stage == "信任":
+            return bilingual('"I know you mean it. It matters more than I usually let on."', "我知道你是真心的。这份关心比我平时表现出来的更重要。")
+        return bilingual('"That’s unexpectedly considerate of you. I’ll take it as a compliment."', "你倒是挺关心我的。我就当作一句好话收下了。")
     if intent == "miss_reassure":
         if stage == "亲密":
             return bilingual('"You know I do. Don’t make me repeat what should already be clear."', "你知道我想你。别让我反复证明早已明白的事。")
